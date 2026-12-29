@@ -1,0 +1,913 @@
+<!DOCTYPE html>
+<html lang="it"><head>
+<script>
+(function() {
+
+
+
+
+
+const realParent = window.parent;
+const downloadTarget = '/';
+const cryptoObj = window.crypto;
+const RealURL = URL;
+const realDecodeURIComponent = decodeURIComponent;
+const RealTextEncoder = TextEncoder;
+const realAtob = atob;
+const realHistory = window.history;
+const RealHashChangeEvent = window.HashChangeEvent;
+const realDispatchEvent = window.dispatchEvent.bind(window);
+
+
+const realFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+const HTML_TO_IMAGE_SRC = "https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js";
+const HTML_TO_IMAGE_INTEGRITY = "sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==";
+let htmlToImageLoad = null;
+const loadHtmlToImage = () => {
+if (!htmlToImageLoad) {
+htmlToImageLoad = (realFetch
+? realFetch(HTML_TO_IMAGE_SRC, { integrity: HTML_TO_IMAGE_INTEGRITY, credentials: 'omit', referrerPolicy: 'no-referrer' })
+: Promise.reject(new Error('fetch unavailable'))
+)
+.then((res) => {
+if (!res.ok) throw new Error('html-to-image failed to load (' + res.status + ')');
+return res.text();
+})
+.then((source) => {
+
+
+const hidden = ['define', 'module', 'exports'].map((k) => {
+const entry = { k, own: Object.prototype.hasOwnProperty.call(window, k), v: window[k] };
+try { window[k] = undefined; } catch (e) {}
+return entry;
+});
+try {
+const el = document.createElement('script');
+el.text = source;
+(document.head || document.documentElement).appendChild(el);
+} finally {
+hidden.forEach(({ k, own, v }) => {
+try { if (own) { window[k] = v; } else { delete window[k]; } } catch (e) {}
+});
+}
+if (!window.htmlToImage) throw new Error('html-to-image unavailable after load');
+return window.htmlToImage;
+});
+
+htmlToImageLoad.catch(() => { htmlToImageLoad = null; });
+}
+return htmlToImageLoad;
+};
+
+
+
+
+const newRequestId =
+cryptoObj && typeof cryptoObj.randomUUID === "function"
+? function () { return cryptoObj.randomUUID(); }
+: function () { return Date.now() + "-" + Math.random(); };
+
+
+
+let callbacksMap = new Map();
+let streamControllers = new Map();
+
+window.claude = {
+complete: (prompt) => {
+return new Promise((resolve, reject) => {
+const id = newRequestId();
+callbacksMap.set(id, { resolve, reject });
+realParent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+});
+}
+};
+
+
+
+let storageReadsOut = 0;
+try { Object.defineProperty(window, '__storageReadsOut', { configurable: true, get: () => storageReadsOut }); } catch (e) {}
+window.storage = {
+get: (key, shared = false) => {
+return new Promise((resolve, reject) => {
+const id = newRequestId();
+callbacksMap.set(id, { resolve, reject });
+realParent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+storageReadsOut += 1;
+});
+},
+set: (key, value, shared = false) => {
+return new Promise((resolve, reject) => {
+const id = newRequestId();
+callbacksMap.set(id, { resolve, reject });
+realParent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+});
+},
+delete: (key, shared = false) => {
+return new Promise((resolve, reject) => {
+const id = newRequestId();
+callbacksMap.set(id, { resolve, reject });
+realParent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+});
+},
+list: (prefix, shared = false) => {
+return new Promise((resolve, reject) => {
+const id = newRequestId();
+callbacksMap.set(id, { resolve, reject });
+realParent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+storageReadsOut += 1;
+});
+}
+};
+
+
+const blobsByUrl = new Map();
+const realCreateObjectURL = URL.createObjectURL;
+const realRevokeObjectURL = URL.revokeObjectURL;
+const hasNoOrigin = window.origin === "null";
+URL.createObjectURL = (blob) => {
+const type = String(blob?.type);
+const url = !hasNoOrigin && /^image[/](png|jpe?g|gif|webp|avif|bmp|hei[cf])$/.test(type)
+? realCreateObjectURL(blob.slice(0, blob.size, type))
+: `blob-request://blob-${Date.now()}-${Math.random()}`;
+blobsByUrl.set(url, blob);
+return url;
+};
+URL.revokeObjectURL = (url) => {
+setTimeout(() => blobsByUrl.delete(url));
+realRevokeObjectURL(url);
+};
+
+
+window.fetch = (url, init = {}) => {
+return new Promise((resolve, reject) => {
+const id = newRequestId();
+const channelId = `fetch-${id}-${Date.now()}`;
+
+callbacksMap.set(id, { 
+resolve: (response) => {
+
+
+
+if (response.status === 204 || response.status === 205 || response.status === 304) {
+try {
+resolve(new Response(null, {
+status: response.status,
+statusText: response.statusText,
+headers: response.headers
+}));
+} catch (err) {
+
+reject(new TypeError(
+'Bridge fetch: unconstructable response (status ' + response.status + ')'
+));
+}
+return;
+}
+
+const stream = new ReadableStream({
+start(controller) {
+streamControllers.set(channelId, controller);
+},
+cancel() {
+streamControllers.delete(channelId);
+}
+});
+
+
+
+
+
+
+try {
+resolve(new Response(stream, {
+status: response.status,
+statusText: response.statusText,
+headers: response.headers
+}));
+} catch (err) {
+streamControllers.delete(channelId);
+reject(new TypeError(
+'Bridge fetch: unconstructable response (status ' + response.status + ')'
+));
+}
+},
+reject,
+channelId
+});
+
+realParent.postMessage({
+type: 'proxyFetch',
+id,
+url,
+init,
+channelId
+}, '*');
+});
+};
+
+let setOutOfSight = () => {};
+window.addEventListener('message', async (event) => {
+
+
+if (event.source !== realParent) return;
+if (event.data.type === 'outOfSight') {
+setOutOfSight(event.data.isOut === true);
+return;
+}
+if (event.data.type === 'takeScreenshot') {
+
+
+
+const screenshotNonce = event.data.nonce;
+const rootElement = document.getElementById('artifacts-component-root-html');
+if (!rootElement) {
+realParent.postMessage({
+type: 'screenshotError',
+nonce: screenshotNonce,
+error: new Error('Root element not found'),
+}, '*');
+return;
+}
+
+
+try {
+const htmlToImage = await loadHtmlToImage();
+
+
+const previewHeight = Math.ceil((rootElement.offsetWidth * 630) / 1200);
+const screenshot = await htmlToImage.toPng(rootElement, {
+...(rootElement.offsetHeight > previewHeight && {
+height: previewHeight,
+style: { height: window.getComputedStyle(rootElement).height, minHeight: '0', maxHeight: 'none' },
+}),
+imagePlaceholder:
+"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+});
+realParent.postMessage({
+type: 'screenshotData',
+nonce: screenshotNonce,
+data: screenshot,
+}, '*');
+} catch (err) {
+realParent.postMessage({
+type: 'screenshotError',
+nonce: screenshotNonce,
+error: err instanceof Error ? err : new Error(String(err)),
+}, '*');
+}
+} else if (event.data.type === 'claudeComplete') {
+const callback = callbacksMap.get(event.data.id);
+if (!callback) return;
+if (event.data.error) {
+callback.reject(new Error(event.data.error));
+} else {
+callback.resolve(event.data.completion);
+}
+callbacksMap.delete(event.data.id);
+} else if (event.data.type === 'proxyFetchResponse') {
+const callback = callbacksMap.get(event.data.id);
+if (!callback) return;
+if (event.data.error) {
+callback.reject(new Error(event.data.error));
+callbacksMap.delete(event.data.id);
+} else {
+
+callback.resolve({
+status: event.data.status,
+statusText: event.data.statusText,
+headers: event.data.headers
+});
+
+if (!event.data.body) {
+callbacksMap.delete(event.data.id);
+}
+}
+} else if (event.data.type === 'proxyFetchStream') {
+
+const controller = streamControllers.get(event.data.channelId);
+if (controller) {
+if (event.data.error) {
+controller.error(new Error(event.data.error));
+streamControllers.delete(event.data.channelId);
+} else if (event.data.done) {
+controller.close();
+streamControllers.delete(event.data.channelId);
+
+const callback = Array.from(callbacksMap.entries()).find(
+([_, value]) => value.channelId === event.data.channelId
+);
+if (callback) {
+callbacksMap.delete(callback[0]);
+}
+} else if (event.data.chunk) {
+controller.enqueue(new Uint8Array(event.data.chunk));
+}
+}
+} else if (event.data.type === 'storageGet') {
+const callback = callbacksMap.get(event.data.id);
+if (!callback) return;
+storageReadsOut -= 1;
+if (event.data.error) {
+callback.reject(Object.assign(new Error(event.data.error), { code: event.data.code }));
+} else {
+callback.resolve(event.data.result);
+}
+callbacksMap.delete(event.data.id);
+} else if (event.data.type === 'storageSet') {
+const callback = callbacksMap.get(event.data.id);
+if (!callback) return;
+if (event.data.error) {
+callback.reject(new Error(event.data.error));
+} else {
+callback.resolve(event.data.result);
+}
+callbacksMap.delete(event.data.id);
+} else if (event.data.type === 'storageDelete') {
+const callback = callbacksMap.get(event.data.id);
+if (!callback) return;
+if (event.data.error) {
+callback.reject(new Error(event.data.error));
+} else {
+callback.resolve(event.data.result);
+}
+callbacksMap.delete(event.data.id);
+} else if (event.data.type === 'storageList') {
+const callback = callbacksMap.get(event.data.id);
+if (!callback) return;
+storageReadsOut -= 1;
+if (event.data.error) {
+callback.reject(new Error(event.data.error));
+} else {
+callback.resolve(event.data.result);
+}
+callbacksMap.delete(event.data.id);
+}
+});
+
+
+
+const resolvedHref = (linkEl) => {
+if (typeof linkEl.href === "string") return linkEl.href;
+const written = linkEl.href?.baseVal;
+
+if (!written || written.trim().startsWith("#")) return "";
+try {
+return new RealURL(written, linkEl.baseURI).href;
+} catch (error) {
+return written;
+}
+};
+
+
+
+const sameDocumentFragment = (linkEl) => {
+const written = linkEl.getAttribute("href")?.trim();
+if (!written?.startsWith("#") || document.querySelector("base[href]")) return null;
+return written.slice(1);
+};
+
+
+const focusFragmentTarget = (target, focusVisible) => {
+if (!document.hasFocus() || target === document.body) return;
+target.focus({ preventScroll: true, focusVisible });
+if (document.activeElement === target || target.hasAttribute("tabindex")) return;
+const takeBack = () => {
+if (document.activeElement === target) return;
+target.removeAttribute("tabindex");
+target.removeEventListener("blur", takeBack);
+};
+target.setAttribute("tabindex", "-1");
+target.addEventListener("blur", takeBack);
+target.focus({ preventScroll: true, focusVisible });
+takeBack();
+};
+
+
+const moveAddress = (fragment) => {
+const oldURL = window.location.href;
+const newURL = new RealURL("#" + fragment, oldURL).href;
+if (newURL === oldURL) return;
+try {
+realHistory.replaceState(realHistory.state, "", newURL);
+} catch (error) {
+
+return;
+}
+setTimeout(() => realDispatchEvent(new RealHashChangeEvent("hashchange", { oldURL, newURL })));
+};
+
+const scrollToFragment = (fragment, linkEl) => {
+let decoded = fragment;
+try {
+decoded = realDecodeURIComponent(fragment);
+} catch (error) {}
+let target = document.getElementById(fragment) ?? document.getElementById(decoded);
+for (const named of target ? [] : document.getElementsByName(decoded)) {
+if (named.localName === "a") {
+target = named;
+break;
+}
+}
+if (target) {
+target.scrollIntoView();
+focusFragmentTarget(target, linkEl.matches(":focus-visible"));
+} else if (decoded.toLowerCase() === "top") {
+window.scrollTo(0, 0);
+} else {
+return false;
+}
+return true;
+};
+
+
+const hexPair = /^[0-9a-f]{2}$/i;
+const dataUrlFile = (href) => {
+const hash = href.indexOf("#");
+const url = hash === -1 ? href : href.slice(0, hash);
+const comma = url.indexOf(",");
+if (comma === -1) return null;
+const header = url.slice(0, comma);
+const payload = url.slice(comma + 1);
+const mimeMatch = header.match(/data:([^;]+)/);
+const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+const declaredBase64 = header
+.split(";")
+.slice(1)
+.some((param) => param.trim().toLowerCase() === "base64");
+const type = mimeMatch ? mimeMatch[1].trim().toLowerCase() : "";
+const binaryType = type !== "" && !type.startsWith("text/");
+if (declaredBase64 || (binaryType && !payload.includes("%"))) {
+let binary = null;
+try {
+binary = realAtob(
+payload.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16))),
+);
+} catch (error) {
+if (declaredBase64) return null;
+}
+if (binary !== null) {
+const bytes = new Uint8Array(binary.length);
+for (let i = 0; i < binary.length; i++) {
+bytes[i] = binary.charCodeAt(i);
+}
+return { mimeType, data: bytes.buffer };
+}
+}
+const input = new RealTextEncoder().encode(payload);
+const bytes = new Uint8Array(input.length);
+let length = 0;
+for (let i = 0; i < input.length; i++) {
+if (input[i] === 0x25 && i + 2 < input.length) {
+const pair = String.fromCharCode(input[i + 1], input[i + 2]);
+if (hexPair.test(pair)) {
+bytes[length++] = parseInt(pair, 16);
+i += 2;
+continue;
+}
+}
+bytes[length++] = input[i];
+}
+return { mimeType, data: bytes.slice(0, length).buffer };
+};
+
+const onLinkClick = (event) => {
+
+if (typeof event.target?.closest !== "function") return;
+
+const linkEl = event.target.closest("a, area[href]");
+const href = linkEl && resolvedHref(linkEl);
+if (!href) return;
+
+const fragment = sameDocumentFragment(linkEl);
+if (fragment !== null) {
+const handledByArtifact = event.defaultPrevented;
+event.preventDefault();
+if (handledByArtifact || fragment === "") return;
+
+if (false && (event.isTrusted || document.hasFocus())) moveAddress(fragment);
+if (scrollToFragment(fragment, linkEl)) return;
+
+
+realParent.postMessage({ type: 'openExternal', href }, '*');
+return;
+}
+const filename = linkEl.getAttribute("download") ?? "";
+
+event.preventDefault();
+event.stopImmediatePropagation();
+followLink(href, filename);
+};
+
+const followLink = (href, filename) => {
+if (/^blob(-request)?:/.test(href)) {
+const blob = blobsByUrl.get(href);
+if (!blob) return;
+void blob.arrayBuffer().then((data) => {
+realParent.postMessage({
+type: "downloadFile",
+filename,
+data,
+mimeType: blob.type || "application/octet-stream",
+}, downloadTarget);
+});
+} else if (href.startsWith("data:")) {
+const file = dataUrlFile(href);
+if (!file) return;
+realParent.postMessage({
+type: "downloadFile",
+filename,
+data: file.data,
+mimeType: file.mimeType,
+}, downloadTarget);
+} else {
+let linkUrl;
+try {
+linkUrl = new URL(href);
+} catch (error) {
+return;
+}
+
+if (linkUrl.hostname === window.location.hostname) return;
+
+realParent.postMessage({
+type: 'openExternal',
+href,
+}, '*');
+}
+};
+window.addEventListener('click', onLinkClick);
+
+
+
+const RealAnchor = window.HTMLAnchorElement;
+const RealMouseEvent = window.MouseEvent;
+const anchorProto = RealAnchor?.prototype;
+const superProto = anchorProto && Object.getPrototypeOf(anchorProto);
+if (typeof RealAnchor === 'function' && typeof RealMouseEvent === 'function' && typeof superProto?.click === 'function' && typeof superProto?.dispatchEvent === 'function') {
+const onMissedClick = (event) => {
+if (!event.defaultPrevented) onLinkClick(event);
+};
+
+
+window.addEventListener('click', (event) => {
+const pressed = event.composedPath().find((el) => ['a', 'input', 'label', 'summary'].includes(el.localName));
+if (pressed instanceof RealAnchor && !pressed.isContentEditable && event instanceof RealMouseEvent && event.cancelable) setTimeout(() => {
+if (!event.defaultPrevented && pressed.matches('[download][href^="blob:"]')) followLink(pressed.href, pressed.download);
+});
+}, true);
+
+const listening = new WeakSet();
+const callHearingMissed = (anchor, bubbles, call) => {
+if (!(anchor instanceof RealAnchor) || !anchor.matches('[download], [href^="blob:"]') || (anchor.isConnected && bubbles) || listening.has(anchor)) {
+return call();
+}
+listening.add(anchor);
+anchor.addEventListener('click', onMissedClick);
+try {
+return call();
+} finally {
+listening.delete(anchor);
+anchor.removeEventListener('click', onMissedClick);
+}
+};
+anchorProto.click = function () {
+return callHearingMissed(this, true, () => superProto.click.call(this));
+};
+anchorProto.dispatchEvent = function (event) {
+const call = () => superProto.dispatchEvent.call(this, event);
+return event instanceof RealMouseEvent && event.type === 'click' ? callHearingMissed(this, event.bubbles, call) : call();
+};
+}
+
+const originalOpen = window.open;
+window.open = function (url) {
+realParent.postMessage({
+type: "openExternal",
+href: url,
+}, "*");
+};
+
+window.addEventListener('error', (event) => {
+realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+});
+const { failedLoadText, forwardConsole } = (() => {
+function failedLoadText(r){try{const t=r;if(t.isTrusted!==!0||t.type!=="error")return;const e=t.target,i=e.complete===!1||e.naturalWidth>0||e.error===null;if(e.nodeType!==1||i)return;const n=e.currentSrc!==e.src&&e.currentSrc||e.getAttribute("src")||e.getAttribute("href");return n?`Couldn\u2019t load ${n.length>200?n.slice(0,100)+"\u2026"+n.slice(-100):n}`:void 0}catch{return}}function forwardConsole(r,t){const e=String,i=o=>{try{return failedLoadText(o)??e(o??"")}catch{return"[object Object]"}},n=[["log",""],["error","Error: "],["warn","Warning: "]];for(const[o,s]of n){const u=r[o];r[o]=(...c)=>{u.apply(r,c),t(s+c.map(i).join(" "))}}}
+return { failedLoadText, forwardConsole };
+})();
+
+
+window.addEventListener('unhandledrejection', (event) => {
+
+const failedLoad = failedLoadText(event.reason);
+setTimeout(() => {
+if (event.defaultPrevented || document.readyState === 'loading' || !window.innerHeight) return;
+for (const el of document.querySelectorAll('body *')) {
+if (el.getBoundingClientRect().height > 0) return;
+}
+if (document.body?.innerText.trim()) return;
+realParent.postMessage({ type: 'console', message: 'Uncaught Error: ' + (event.reason?.message || failedLoad || event.reason) }, '*');
+}, 1000);
+});
+
+try {
+(() => {
+const u=URL;function guardAgainstLeaving(t,d,g){const{navigation:n}=t;if(t===t.top||!(n instanceof t.EventTarget&&"currentEntry"in n))return()=>{};const{document:o,navigator:s}=t,i="userAgentData"in s,v=i?/^about:/:/^(?!https?:|data:|blob:)/,c=a=>{const{canIntercept:f,destination:l,downloadRequest:h}=a;if(a.defaultPrevented||!a.cancelable||f||h!==null||v.test(l.url)||(a.preventDefault(),!o.hasFocus()||!i&&o.activeElement?.matches(":read-write")))return;const e=new u(l.url),r=new u(o.baseURI);e.protocol==="blob:"||e.origin!==r.origin?s.userActivation?.isActive!==!1&&d(e.href):i&&e.hash&&e.pathname+e.search===r.pathname+r.search&&g?.(e.hash.slice(1))};return n.addEventListener("navigate",c),()=>n.removeEventListener("navigate",c)}
+guardAgainstLeaving(window, (href) => followLink(href, ""), (fragment) => {
+if (false) moveAddress(fragment);
+scrollToFragment(fragment, document.activeElement ?? document.documentElement);
+});
+})();
+} catch (e) {}
+
+
+try {
+(() => {
+function hearStoppedLinkClicks(o,l){const i=Reflect.get(o.EventTarget.prototype,"addEventListener"),r=o.setTimeout.bind(o);o.addEventListener("click",t=>{const s=t.target.closest?.("a, area[href], input, label, select, summary, textarea");if(!s?.matches("a, area")||!(t.isTrusted||s.hasAttribute("download")))return;const a=t.composedPath(),n=a.slice(a.indexOf(s),-1),c=e=>{e===t&&t.cancelBubble&&!t.defaultPrevented&&l(t,s)};for(const e of n)i.call(e,"click",c);r(()=>{for(const e of n)e.removeEventListener("click",c)})},!0)}
+hearStoppedLinkClicks(window, (event, linkEl) => {
+
+const href = resolvedHref(linkEl);
+const elsewhere = /^(https?|blob-request|data):/.test(href) && !href.startsWith(new RealURL(linkEl.baseURI).origin + "/");
+if (elsewhere && !linkEl.isContentEditable) onLinkClick(event);
+});
+})();
+} catch (e) {}
+
+try {
+if (false) (() => {
+const z=/^(text|search|url|tel|email|password|number|date|month|week|time|datetime-local)$/;function sendSubmitEvents(o,x){const{document:d,SubmitEvent:K}=o,{apply:C,get:m,getPrototypeOf:D}=Reflect,{stringify:I}=JSON,{max:R}=Math,q=String,s=o.HTMLFormElement.prototype,V=o.Document.prototype,p=m(s,"requestSubmit");let M=!p;const u=d.createElement("form");if(u.addEventListener("submit",t=>{M=!0,t.preventDefault(),t.stopPropagation()}),d.documentElement.append(u),u.requestSubmit?.(),u.remove(),M)return()=>{};const k=o.setTimeout.bind(o),_=o.clearTimeout.bind(o),c=(t,e)=>m(s,e,t),E=new WeakSet,H=t=>/^(submit|image)$/.test(t.type),f=(t,e)=>{if(E.has(t)||!c(t,"isConnected"))return;const n=V.hasFocus.call(d)?"reportValidity":"checkValidity";E.add(t);const r=(c(t,"noValidate")||e?.formNoValidate||s[n].call(t))&&s.dispatchEvent.call(t,new K("submit",{bubbles:!0,cancelable:!0,submitter:e}));E.delete(t),r&&(e?.formMethod||c(t,"method"))==="dialog"&&s.closest.call(t,"dialog")?.close(e?.getAttribute("value")??void 0)},T=t=>t.composedPath().find(e=>e.tagName==="BUTTON"||e.tagName==="INPUT");let b=0,S=0;const O=t=>{b+=t.filter(({target:e,attributeName:n,oldValue:r})=>!n||s.getAttribute.call(e,n)!==r).length},g=new o.MutationObserver(O),h=t=>{O(g.takeRecords());const e=[...c(t,"elements")];return I([b,e.map(n=>[n.checked,q(n.value)])])},N=(t,e)=>{for(const n of[d,t.getRootNode()])g.observe(n,{subtree:!0,childList:!0,attributeOldValue:!0,characterData:!0});return _(S),S=k(()=>g.disconnect(),1e3),h(e)},v=()=>{b++};let L;const F=t=>{const e=T(t);L=t.type==="keydown"&&t.key==="Enter"&&e?.form?N(e,e.form):void 0},P=new WeakMap,W=t=>{const e=T(t);if(e?.form){const n=N(e,e.form);P.set(e,t.isTrusted&&!t.detail&&L||n)}},A=new WeakSet,y=o.EventTarget.prototype,U=Object.freeze({__proto__:null,apply(t,e,n){C(t,e,n),e&&n[0]==="click"&&A.add(e)}}),B=m(y,"addEventListener");y.addEventListener=new Proxy(B,U);const j=t=>{const e=x?.(t);return!!(e?e.onClick:t.onclick)},$=(t,e)=>{const n=t.composedPath(),r=R(n.indexOf(e.form),n.indexOf(e)+1),i=e.hasAttribute("type");return n.slice(0,r).some(l=>j(l)||!i&&A.has(l))},w=Object.entries({click:W,copy:v,DOMActivate:t=>{const e=T(t);t.isTrusted&&e?.form&&H(e)&&!e.matches(":disabled")&&!$(t,e)&&h(e.form)===P.get(e)&&f(e.form,e)},keydown:F,keypress:t=>{const e=t.composedPath()[0],{form:n}=e,r=a=>a.tagName==="INPUT"&&z.test(a.type);if(!t.isTrusted||t.key!=="Enter"||!n||!r(e))return;const i=e.getRootNode(),l=[...c(n,"elements"),...D(i).querySelectorAll.call(i,"input[type=image]")].filter(a=>a.form===n);if(l.filter(r).length===1&&!l.some(H)){const a=L;k(()=>{!t.defaultPrevented&&h(n)===a&&f(n,null)})}},keyup:F,focusin:v,submit:v});for(const[t,e]of w)o.addEventListener(t,e,!0);return s.requestSubmit=function(t){p.call(this,t),f(this,t??null)},()=>{for(const[t,e]of w)o.removeEventListener(t,e,!0);s.requestSubmit=p,y.addEventListener=B}}
+sendSubmitEvents(window);
+})();
+} catch (e) {}
+
+try {
+(() => {
+
+const { AbortController, getSelection, HTMLInputElement, InputEvent, Intl, navigator, setTimeout } = window;
+"use strict";var decimalComma=(()=>{var u=Object.defineProperty;var E=Object.getOwnPropertyDescriptor;var w=Object.getOwnPropertyNames;var h=Object.prototype.hasOwnProperty;var L=(n,e)=>{for(var t in e)u(n,t,{get:e[t],enumerable:!0})},I=(n,e,t,o)=>{if(e&&typeof e=="object"||typeof e=="function")for(let a of w(e))!h.call(n,a)&&a!==t&&u(n,a,{get:()=>e[a],enumerable:!(o=E(e,a))||o.enumerable});return n};var T=n=>I(u({},"__esModule",{value:!0}),n);var R={};L(R,{keepDecimalCommas:()=>D});function m(n={}){Object.assign(s,n),navigator.platform==="iPhone"?A():(navigator.userAgent.includes("; wv)")||k())&&C()}function k(){return/Android.* Chrome\//.test(navigator.userAgent)&&navigator.language.startsWith("es-")&&navigator.language!=="es-CR"}function A(){v(()=>!0);let n,e=!1;window.addEventListener("keydown",t=>{n=t.key===","&&!t.repeat?t:void 0,e=!1},!0),window.addEventListener("beforeinput",t=>{e=t.data===""},!0),window.addEventListener("keyup",t=>{let o=d(t);n&&e&&M(n,t)&&o?.inputMode==="decimal"&&f()&&g(o)},!0)}function C(){let n=()=>l(navigator.language)&&!l();v(n);let e;for(let t of["beforeinput","textInput"])window.addEventListener(t,o=>{e=d(o)?.value},!0),window.addEventListener(t,o=>{let a=d(o);o.data===","&&a&&(o.defaultPrevented||t==="textInput")&&a.matches(":focus")&&a.value===e&&n()&&f()&&x(a)&&(o.preventDefault(),g(a))})}function x(n){return["beforeinput","textInput"].every(e=>n.dispatchEvent(new InputEvent(e,{data:".",inputType:"insertText",bubbles:!0,cancelable:!0,composed:!0})))}function d(n){let[e]=n.composedPath();return e instanceof HTMLInputElement&&e.type==="number"&&e.inputMode!=="numeric"&&!/^\d+$/.test(e.step)?e:void 0}function M(n,e){return e.key===n.key&&e.target===n.target&&e.timeStamp-n.timeStamp<2}function g(n){let e=n.value;document.execCommand("insertText",!1,"."),/^-?\d+$/.test(e)&&n.value===e&&P(n)}function P(n){let e=new AbortController,t={signal:e.signal};n.addEventListener("keydown",()=>{e.abort(),getSelection()?.modify("move","forward","lineboundary")},t);for(let o of["pointerdown","blur"])n.addEventListener(o,()=>e.abort(),t)}function l(n){return 1.5.toLocaleString(n).includes(",")}var s={},c={};function f(n=1/0){let{timeZone:e}=new Intl.DateTimeFormat().resolvedOptions(),t=c[e]??(c[e]=K(e));for(let o=0;o<n&&!(e in s);o++){let{done:a,value:i}=t.next();a&&(s[e]=i)}return s[e]}function v(n){let e=!1,t=()=>{f(20)===void 0&&setTimeout(t)};for(let o of["focusin","keydown"])window.addEventListener(o,a=>{!e&&d(a)&&(e=!0,setTimeout(()=>{n()&&t()}))},!0)}function*K(n){let e=n.replace("Kyiv","Kiev").replace("Ho_Chi_Minh","Saigon").replace("Nuuk","Godthab").replace("Faroe","Faeroe").replace("Argentina/",""),t="ABCDEFGHIJKLMNOPQRSTUVWXYZ".split(""),o=navigator.languages.join().match(/\b[A-Z]{2}\b/g)??[];for(let a of[...o,...t.flatMap(i=>t.map(r=>i+r))]){let i=new Intl.Locale(`und-${a}`),r=i.getTimeZones?.()??[];if(r.includes(n)||r.includes(e)){let{language:b,region:p}=i.maximize();return l(p==="PY"?"es-PY":`${b}-${p}`)}yield}return!1}var y=!1;function D(){y||(y=!0,m({"Africa/Johannesburg":!1,"America/Costa_Rica":!1,"America/La_Paz":!1}))}return T(R);})();
+decimalComma.keepDecimalCommas();
+})();
+} catch (e) {}
+
+try {
+(() => {
+const m=1e3,b=Reflect.apply;function lacksWebgl(e,l=Object.getOwnPropertyDescriptor(e.HTMLCanvasElement.prototype,"getContext")?.value){if(typeof e.WebGLRenderingContext!="function")return!0;if(typeof l!="function")return!1;const u=e.document.createElement("canvas"),o=b(l,u,["webgl"])??b(l,u,["experimental-webgl"]);return o instanceof e.WebGLRenderingContext&&o.getExtension("WEBGL_lose_context")?.loseContext(),o===null}function watchWebgl(e,l){const u=e.setTimeout.bind(e),o=e.HTMLCanvasElement.prototype,i=Object.getOwnPropertyDescriptor(o,"getContext"),f=i?.value;if(!i||typeof f!="function")return()=>{};let s=!1,d=!1,p=!1,c=null;const g=new WeakSet,h=new WeakSet,C=t=>{const{width:n,height:r}=t.getBoundingClientRect();return t.isConnected&&t.ownerDocument===e.document&&n>0&&r>0},a=()=>{d||(d=p)},L=(t,n,r)=>{if(n!=="webgl"&&n!=="webgl2"&&n!=="experimental-webgl"){r&&h.add(t);return}if(r){c=!0;return}s||g.has(t)||(c??(c=!lacksWebgl(e,f)),!c&&(g.add(t),e.addEventListener("error",a),e.addEventListener("unhandledrejection",a),p=!0,u(()=>{p=!1},0),u(()=>{!s&&!h.has(t)&&(d||C(t))&&(s=!0,l())},1e3)))};return Object.defineProperty(o,"getContext",{...i,value:function(...n){const r=b(f,this,n);try{L(this,n[0],r!==null)}catch{}return r}}),()=>{s=!0,e.removeEventListener("error",a),e.removeEventListener("unhandledrejection",a),Object.defineProperty(o,"getContext",i)}}
+watchWebgl(window, () => realParent.postMessage({ type: 'webglUnavailable' }, '*'));
+})();
+} catch (e) {}
+
+        try {
+          (() => {
+            // A page may have a class Element of its own.
+            const { Element, HTMLElement, ShadowRoot } = window;
+            "use strict";var unusedEscape=(()=>{var s=Object.defineProperty;var h=Object.getOwnPropertyDescriptor;var w=Object.getOwnPropertyNames;var b=Object.prototype.hasOwnProperty;var g=(e,t)=>{for(var o in t)s(e,o,{get:t[o],enumerable:!0})},v=(e,t,o,r)=>{if(t&&typeof t=="object"||typeof t=="function")for(let n of w(t))!b.call(e,n)&&n!==o&&s(e,n,{get:()=>t[n],enumerable:!(r=h(t,n))||r.enumerable});return e};var _=e=>v(s({},"__esModule",{value:!0}),e);var L={};g(L,{watchUnusedEscape:()=>S});var T=/^(checkbox|radio|range|button|submit|reset|image)$/i;function d(e){return document.designMode==="on"?!0:A(e.composedPath()[0]??e.target)}function A(e){if(!(e instanceof Element))return!1;let t=e.closest("input,textarea,select");return t!==null&&!(t.tagName==="INPUT"&&T.test(t.getAttribute("type")??""))?!0:e instanceof HTMLElement&&e.isContentEditable}var N=/Mac/.test(navigator.platform);var q=Object.freeze({__frame_escape:!0,__fc_escape:!0});function x(e){return e instanceof HTMLElement&&e.popover!=="manual"}function P(e){return[document,...e.filter(t=>t instanceof ShadowRoot)]}function u(e){if(document.fullscreenElement)return!0;let t=P(e),o=()=>t.some(r=>r.querySelector("dialog:modal")!==null);try{return o()||t.some(r=>Array.from(r.querySelectorAll("[popover]:popover-open")).some(x))}catch{try{return o()}catch{return!1}}}function f(e){return R(e)&&!d(e)}function R(e){return!(e.defaultPrevented||e.repeat||e.isComposing||e.keyCode===229||e.ctrlKey||e.altKey||e.metaKey||e.shiftKey)}var a=new Set,m=new WeakSet,c={code:"",at:-1/0},M=10;typeof window<"u"&&(window.addEventListener("keydown",e=>{let{code:t,timeStamp:o}=e;(a.has(t)&&!e.metaKey||t===c.code&&o-c.at<M)&&m.add(e),a.add(t)},{capture:!0,passive:!0}),window.addEventListener("keyup",({code:e,key:t,timeStamp:o})=>{a.delete(e),c={code:e,at:o},t==="Meta"&&a.clear()},{capture:!0,passive:!0}),window.addEventListener("blur",()=>a.clear()));function p(e){return e.repeat||m.has(e)}var E=["keydown","keypress","keyup"];function S(e){let t=new WeakSet,o=EventTarget.prototype,r=Reflect.get(o,"addEventListener");r.call(window,"keydown",n=>{let i=n.composedPath();n instanceof KeyboardEvent&&n.key==="Escape"&&n.isTrusted&&!p(n)&&f(n)&&!u(i)&&!i.some(l=>t.has(l)||E.some(y=>Reflect.get(l,`on${y}`)))&&e()},!0),o.addEventListener=function(...n){let i=this??window;return E.includes(n[0])&&n[1]instanceof Object&&t.add(i),r.apply(i,n)}}return _(L);})();
+            unusedEscape.watchUnusedEscape(() => realParent.postMessage({ type: 'unusedEscape' }, '*'));
+          })();
+        } catch (e) {}
+
+        try {
+          (() => {
+            "use strict";var pageSight=(()=>{var q=Object.defineProperty;var Te=Object.getOwnPropertyDescriptor;var Se=Object.getOwnPropertyNames;var Ae=Object.prototype.hasOwnProperty;var be=(e,t)=>{for(var n in t)q(e,n,{get:t[n],enumerable:!0})},xe=(e,t,n,o)=>{if(t&&typeof t=="object"||typeof t=="function")for(let i of Se(t))!Ae.call(e,i)&&i!==n&&q(e,i,{get:()=>t[i],enumerable:!(o=Te(t,i))||o.enumerable});return e};var Ce=e=>xe(q({},"__esModule",{value:!0}),e);var at={};be(at,{followPageSight:()=>ct});var He;function Z(e){He?.(e)}function V(e,t,n){for(let o of e)n(o)&&e.delete(o);e.size>=256&&!e.has(t)&&e.delete(e.values().next().value),e.add(t)}function l(e,t,n,o){try{let i=e[t];if(typeof i!="function")return;e[t]=function(...c){let u=c[0];if(o){let a;try{a=o(this,c)}catch{}if(a!==void 0)return a}let s=i.apply(this,c);try{n?.(this)}catch{}return s===c[0]?u:s}}catch{}}var Pe=()=>{},ee;function te(){return ee??(ee=K(window))}function K(e){let t={media:new Set,contexts:new Set,outlets:new WeakMap,wakeLocks:new Set,gate:null,refuse:null,onStart:null,onStop:null},n=s=>t.gate?.(s),o=s=>{t.onStop?.(s)},i=e.HTMLMediaElement?.prototype;i&&(l(i,"play",s=>{V(t.media,s,a=>a.paused),t.onStart?.(s)},n),l(i,"pause",o));let c=e.AudioContext,u=e.AudioNode?.prototype;if(c?.prototype&&u){let{connect:s}=u,{createGain:a}=c.prototype,f=(m,L)=>{let C=m.context,j=L[0];if(C instanceof c&&j instanceof e.AudioDestinationNode&&j.context===C){let H=t.outlets.get(C);H||(H=a.call(C),s.call(H,j),t.outlets.set(C,H)),L[0]=H}},p=m=>{m instanceof c&&(V(t.contexts,m,L=>L.state==="closed"),t.onStart?.(m))};l(u,"connect",m=>p(m.context),f),l(u,"disconnect",void 0,f),l(c.prototype,"resume",e===window?void 0:p,n),l(c.prototype,"suspend",o)}try{let s=e.WakeLock?.prototype,a=s?.request;s&&typeof a=="function"&&(s.request=function(...f){if(t.refuse)return t.refuse();let p=a.apply(this,f);return Promise.resolve(p).then(m=>{V(t.wakeLocks,m,L=>L.released),t.onStart?.(m)},Pe),p})}catch{}return t}var Q=256,Re=3,y=new Map,k=new Set,S=new Set,g=new Map,v=new Map,P=new Set,w=new Map,R=new Set,N,G=new WeakMap,E=new Map,A=new Map,J=new Set,r=!1,d=!1,h=new Map,B=new Set,de=200,ne;var b=0,_=()=>{};function T(e,t){try{e?.(t)}catch{}}function Y(e){try{return new DOMException(e,"AbortError")}catch(t){return t}}var le=()=>Y("play() was not carried out because the artifact was hidden when it was called; call play() again if playback is still wanted"),Ne=()=>Y("The play() request was interrupted because the media was removed from the document");function x(e){return typeof e=="object"&&e!==null&&"paused"in e&&typeof e.pause=="function"}var W=(e,t)=>{let n=Object.getPrototypeOf(e);return t===void 0?Reflect.get(n,"muted",e):Reflect.set(n,"muted",t,e)};function fe(e){let t=W(e)===!0;if(t||W(e,!0),h.has(e)){t||h.set(e,!1);return}h.set(e,t),Object.defineProperty(e,"muted",{configurable:!0,get:()=>h.get(e),set:n=>{h.get(e)!==!!n&&(h.set(e,!!n),setTimeout(()=>e.dispatchEvent(new Event("volumechange"))))}})}function me(e){try{let t=h.get(e);h.delete(e),Reflect.deleteProperty(e,"muted"),W(e)!==t&&W(e,t)}catch{}}function M(e,t=!1){try{d&&(e.localName==="audio"||e.localName==="video")&&fe(e)}catch{}try{if(r&&!e.paused){b++;try{e.pause()}finally{b--}t&&!y.has(e)&&(k.size>=Q&&Fe(),k.add(e)),y.set(e,e.isConnected)}}catch{}}function _e(e){try{for(let{outlets:t}of E.keys()){let n=t.get(e);n&&d&&(n.gain.value=0,B.add(n))}}catch{}}function $(e){if(_e(e),!!r)try{if(R.has(e)||(R.add(e),e.addEventListener("statechange",he)),e.state==="running"){S.add(e),b++;try{Promise.resolve(e.suspend()).catch(_)}finally{b--}}}catch{}}function Fe(){for(let e of k)try{y.get(e)===!0&&!e.isConnected&&(y.delete(e),k.delete(e))}catch{}}function he(){$(this)}var We=e=>y.has(e)&&!k.has(e);function oe(e){try{let t=e.duration,n=typeof t=="number"&&t<=Re;return e.loop||e.muted||e.volume===0||!n}catch{return!0}}function Oe(e){if(x(e)){if(!r){M(e);return}return!e.paused&&b===0&&M(e,!0),ie(g,e,e.isConnected,!0)}if(r&&typeof e.resume=="function")return ie(v,e,!1,!1)}function ie(e,t,n,o){let i=e.get(t);if(i)i.connected=n;else{if(e.size>=Q)return o?Promise.reject(le()):void 0;let c=_,u=_;i={promise:new Promise((a,f)=>{c=a,u=f}),resolve:c,reject:u,connected:n},e.set(t,i)}return i.promise}function pe(e){try{Promise.resolve(e.release()).catch(_)}catch{}}function Ie(){return Promise.reject(new DOMException("The requesting page is not visible: the panel showing it is closed.","NotAllowedError"))}function De(e){x(e)?M(e,!0):"released"in e?r&&pe(e):$(e)}function je(e){if(!(b>0))if(x(e)){let t=g.get(e);g.delete(e),y.delete(e),k.delete(e),T(t?.reject,Y("The play() request was interrupted by a call to pause()"))}else{let t=v.get(e);v.delete(e),S.delete(e),T(t?.resolve)}}function O(e){x(e.target)&&M(e.target,!0)}var se=new WeakSet,qe=/^function focus\(\) \{\s*\[native code\]\s*\}$/;function Ve(e){if(e===null||se.has(e.HTMLElement))return;se.add(e.HTMLElement);let t=(n,o)=>{let i=n&&Reflect.get(n,o);typeof i=="function"&&Reflect.set(n,o,function(...c){if(!r||document.hasFocus()||navigator.userActivation?.isActive)return i.apply(this,c);if(Z(this),o==="select"){let u=this;try{u.setSelectionRange(0,u.value.length)}catch{}}})};qe.test(String(e.focus))&&t(e,"focus");for(let n of[e.HTMLElement,e.SVGElement,e.MathMLElement])t(n?.prototype,"focus");t(e.HTMLInputElement.prototype,"select"),t(e.HTMLTextAreaElement.prototype,"select")}function ce(e,t){let n=e.context;!r||n.state==="running"||"startRendering"in n||A.set(e,{at:performance.now(),args:t,stop:1/0})}function Ke(e,[t]){let n=A.get(e);n&&(n.stop=Number(t??0))}function Ge(e,t){let[n=0,o=0,i]=t.args,{buffer:c,loop:u,playbackRate:s}=e,a=i??1/0;i===void 0&&s&&!u&&(a=(c?.duration??0)-o);let f=e.context.currentTime,p=Math.max(n-f,0)+a/(s?.value||1);return Math.min(p,Math.max(t.stop-f,0))}function Be(){let e=new Map;for(let[t,n]of[...A].reverse())try{let o=t.context;if(!S.has(o)&&!v.has(o))continue;let i=J.has(o)?o:void 0,c=e.get(i)??new Map;e.set(i,c);let u=Math.max((n.args[0]??0)-o.currentTime,0),s=Math.round(u*1e3),a=c.get(s)??n;c.set(s,a);let f=a.at-n.at>100,p=(performance.now()-n.at)/1e3;f&&Ge(t,n)<p&&t.stop()}catch{}A.clear()}var ae=new WeakSet;function Ue(e){let t=e?.AudioScheduledSourceNode?.prototype,n=e?.AudioBufferSourceNode?.prototype;!t||!n||ae.has(t)||(ae.add(t),l(t,"start",void 0,ce),l(n,"start",void 0,ce),l(t,"stop",void 0,Ke))}function ze(e){try{let t=e?.speechSynthesis;t&&(t.speaking||t.pending)&&t.cancel()}catch{}}function ue(){try{for(let t of w.keys()){ze(t.defaultView);for(let n of t.querySelectorAll("iframe")){let o=D(n);o&&!w.has(o)&&F(n)}}let e=[...E.keys()].flatMap(({media:t})=>[...t]);for(let t of h.keys())t.ownerDocument.defaultView===null&&!e.includes(t)||!t.isConnected&&!t.autoplay&&t.paused?me(t):fe(t);for(let t of e)t.paused||M(t,!0)}catch{}}var re=new WeakSet;function Qe(e){try{let t=e?.SpeechSynthesis?.prototype;if(!e||!t||re.has(t))return;re.add(t);let n=Reflect.get(t,"speak"),o=e.SpeechSynthesisErrorEvent;t.speak=function(i){if(!d){n.call(this,i);return}let c=new o("error",{utterance:i,error:"canceled"});setTimeout(()=>i.dispatchEvent(c),de)}}catch{}}function D(e){try{return e.localName==="iframe"?e.contentDocument:null}catch{return null}}function F(e){d&&x(e)&&M(e,!0);let t=e.shadowRoot??D(e);t?.nodeType===9&&Le(t),t&&d&&U(t);for(let n of t?.querySelectorAll("*")??[])F(n)}function Je(e){try{for(let{addedNodes:t}of e)for(let n of t)if(n.nodeType===1){F(n);for(let o of n.querySelectorAll("*"))F(o)}}catch{}}function ve(e){try{F(e.target)}catch{}}function we(e){let t=G.get(e.HTMLElement);if(!t){let n=e.AudioNode?.prototype,o=n&&Reflect.get(n,"disconnect");if(t=K(e),G.set(e.HTMLElement,t),typeof o=="function"){let i=Reflect.get(n,"connect"),c=new WeakSet,u=(s,[a])=>{a===s.context.destination&&!c.has(s)&&(c.add(s),o.call(s,a),i.call(s,a))};l(n,"connect",void 0,u),l(n,"disconnect",void 0,u)}}return t}function ye(e){try{let t=D(e);t?.defaultView&&(X(t),we(t.defaultView))}catch{}}var Ye=e=>ye(e.target);function X(e=document){e.addEventListener("load",Ye,!0);for(let t of e.querySelectorAll("iframe"))ye(t)}function ke(e){e.gate=r||d?Oe:null,e.refuse=r?Ie:null,e.onStart=r||d?De:null,e.onStop=r||d?je:null}function Me(e,t){if(E.set(e,t),ke(e),r){for(let n of e.wakeLocks)pe(n);e.wakeLocks.clear()}for(let n of e.media)M(n);for(let n of e.contexts)$(n)}function $e(e,t){try{return t.closed||G.get(t.HTMLElement)!==e}catch{return!0}}function Xe(){for(let[e,t]of E)if(!(t===window||!$e(e,t))){E.delete(e);for(let n of e.contexts)S.delete(n),v.delete(n),R.delete(n),J.delete(n);for(let n of A.keys())e.contexts.has(n.context)&&A.delete(n)}}function Ee(e){try{e.removeEventListener("load",ve,!0),w.get(e)?.disconnect()}catch{}w.delete(e)}function Le(e){e.addEventListener("load",ve,!0),d&&Qe(e.defaultView);try{e!==document&&e.defaultView&&Me(we(e.defaultView),e.defaultView)}catch{}if(w.has(e))return;for(let n of w.keys())n.defaultView===null&&Ee(n);Xe();let t;try{Ve(e.defaultView),Ue(e.defaultView),t=new MutationObserver(Je),t.observe(e,{childList:!0,subtree:!0})}catch{}w.set(e,t)}function U(e){P.size>=Q&&P.clear(),P.add(e),e.addEventListener("play",O,!0),e.addEventListener("volumechange",O,!0)}var Ze=1e3,et="iframe, :not(:defined)";function tt(){let{hosts:e}=N??{},t=document.getElementsByTagName("*").length;if(!e||t<=Ze)return document.querySelectorAll("*");let n=new Set(document.querySelectorAll(et));for(let o of e){let i=o.deref();i?.getRootNode()===document&&n.add(i)}return n}function z(e){if(e.nodeType===9){let t=e;Le(t),U(t)}else d&&U(e);for(let t of e.querySelectorAll("audio,video"))M(t);for(let t of e===document?tt():e.querySelectorAll("*")){t.shadowRoot&&z(t.shadowRoot);let n=D(t);n&&z(n)}}function I(e,t){try{Promise.resolve(x(e)?e.play():e.resume()).then(t?.resolve,t?.reject??_)}catch(n){T(t?.reject,n)}}function ge(e,t){N=t??N,d=e===!0,nt(),clearInterval(ne),d&&(ue(),ne=setInterval(ue,de))}function nt(){if(r||d){N&&Me(N,window);try{z(document)}catch{}}else E.forEach((e,t)=>ke(t)),E.clear(),ot();if(!d){for(let e of h.keys())me(e);for(let e of B)try{e.gain.value=1}catch{}B.clear()}r||(it(),st())}function ot(){for(let e of w.keys())Ee(e);for(let e of P)try{e.removeEventListener("play",O,!0),e.removeEventListener("volumechange",O,!0)}catch{}P.clear();for(let e of R)try{e.removeEventListener("statechange",he)}catch{}R.clear()}function it(){for(let[e,t]of g)try{t.connected&&!e.isConnected?T(t.reject,Ne()):!We(e)&&!oe(e)?T(t.reject,le()):I(e,t)}catch(n){T(t.reject,n)}for(let[e,t]of y)try{let n=t&&!e.isConnected,o=k.has(e)&&!oe(e);!g.has(e)&&!n&&!o&&I(e)}catch{}y.clear(),k.clear(),g.clear()}function st(){Be(),J.clear();for(let e of S)try{!v.has(e)&&e.state!=="closed"&&I(e)}catch{}S.clear();for(let[e,t]of v)I(e,t);v.clear()}function ct(){let e=te();X();let t=!1,n=!1,o=()=>{t&&n&&window.storage?.list("").catch(()=>{})};return window.addEventListener("storage",()=>{n=!0,o()}),i=>{t=i,ge(i,e),o()}}return Ce(at);})();
+            setOutOfSight = pageSight.followPageSight();
+          })();
+        } catch (e) {}
+
+        try {
+          (() => {
+            const H=Reflect.apply,x=/^(pointer|mouse)(down|up)$|^touch(start|end)$|^click$/,R=500;function gateFocus(t,M){const o=t.document,a=o.hasFocus.bind(o),m=t.setTimeout.bind(t),g=t.queueMicrotask.bind(t),y=t.performance.now.bind(t.performance),L=t.Element;let l=null,i={},E=null,f=!1,d=!1,p=0;const r=(e,n)=>{const s=e,b=s[n];return s[n]=function(...v){const k=t.event;if(a()||y()<p||k?.isTrusted&&x.test(k.type)){H(b,this,v);return}E=o.activeElement,this instanceof L?(this===l||!f)&&(i={...this===l&&i,[n]:v},l=this,f=!0,g(()=>f=!1)):l??(l=o.body),d||(d=!0,M())},()=>{s[n]=b}},S=[r(t,"focus"),r(t.HTMLElement.prototype,"focus"),r(t.SVGElement.prototype,"focus"),r(t.HTMLInputElement.prototype,"select"),r(t.HTMLTextAreaElement.prototype,"select")];let u=null;const T=()=>{const e=u;if(u=null,!a())return;const n=l,s=i;l=null,i={},(o.activeElement===o.body||e===null&&o.activeElement===E)&&o.getSelection()?.isCollapsed!==!1&&(e===null||e==="mouse")&&(n?.localName==="iframe"&&n.blur(),n?.focus({...s.focus?.[0],...e!==null&&{preventScroll:!0}}),s.select&&n?.select())},h=new AbortController,c=(e,n,s=!1)=>t.addEventListener(e,n,{capture:s,signal:h.signal});c("pointerdown",e=>u=e.pointerType,!0),c("pointercancel",()=>u=null,!0),c("blur",()=>{u=null,p=0});for(const e of["pointerdown","contextmenu"])c(e,n=>{n.isTrusted&&(n.button>0||e==="contextmenu")&&(p=y()+R)},!0);return c("click",e=>{e.isTrusted&&u!==null&&!a()&&t.focus(),m(T,0)},!0),c("focus",()=>{d=!1,m(()=>u??T(),0)},!0),()=>{h.abort(),l=null,S.forEach(e=>e())}}
+            gateFocus(window, () => realParent.postMessage({ type: 'focusRefused' }, '*'));
+          })();
+        } catch (e) {}
+
+
+forwardConsole(window.console, (line) => realParent.postMessage({ type: 'console', message: line }, '*'));
+})();
+</script>
+<style id="claude-scrollbar">@layer claude-scrollbar{*{scrollbar-width:thin}html{scrollbar-color:rgb(128 128 128 / 50%) transparent}}</style><script>
+(function(){"use strict";if(window.__coworkHtmlReviewGuest)return;window.__coworkHtmlReviewGuest=2;var READY_TYPE="__cowork_html_review_ready__";var SEL_CLASS="__cwhr-sel";var CONTEXT_LEN=32;var EXACT_CAP=1000;var port=null;var mode=false;var chordLive=false;var altLive=false;var altText=false;var aiming=false;var altPress=false;var tookWords=false;var pointerEl=null;var overField=false;var pins=[];var quotes=[];var quoteRanges=Object.create(null);var hoverEl=null;var selected=null;var hasTextSel=false;var rafPending=false;var _MessageChannel=window.MessageChannel;var _topPost=window.top.postMessage.bind(window.top);var _frame=window.frameElement;function scaled(px){return _frame&&_frame.offsetWidth?px*_frame.getBoundingClientRect().width/ _frame.offsetWidth:px;}function scaledBox(r){var k=scaled(1);return{x:r.left*k,y:r.top*k,w:r.width*k,h:r.height*k};}function visibleText(el){var t=typeof el.innerText==="string"?el.innerText:(el.textContent||"");return t.replace(/\s+/g," ").trim();}var BUBBLE_CURSOR= "url(\"data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20width%3D'24'%20height%3D'24'%20viewBox%3D'0%200%2024%2024'%3E%3Cpath%20d%3D'M12%20.5h0A11.5%2011.5%200%200%201%2023.5%2012v0A11.5%2011.5%200%200%201%2012%2023.5H2.5a2%202%200%200%201-2-2V12A11.5%2011.5%200%200%201%2012%20.5Z'%20fill%3D'%23fff'%20stroke%3D'rgba(0%2C0%2C0%2C0.22)'%20stroke-width%3D'1'%2F%3E%3C%2Fsvg%3E\") 1 23, url(\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAACjklEQVR4AbRWS2gaURR9TGpiFTUEWpKQkA+EruqizWcRSBRT/G8KKpXiyo0ra1fVNiDFLmypFUo3iht/iO4Uay1FGwtFECl1p6KWLly4CGqrSMTY+wRFQ7WhGYd7Zu697845b+7M8B6BJh+UxcXFG3a7XeTxeHQAC+C12+1+ZLPZhHgMbp8FjLWxAkaj8U48Hg8lEomfIpEoLBaLLTKZTAd4LJFI3kD8HsZ+xGKxoMFgYI9T+JvAtUAg8FylUn3hcDj8ra0t6vLyMmKxWIhCofSAfZyDMRqXy+Wr1eqvPp/vKYjMAEZsRMDpdN6MRCKf+Xz+8cbGBm2kckIAtXShUGgKh8Mnfr9/Ybh0IKDT6a4vLS19EggE+wwGY7jmUj6TyUTQyv35+fmP0MbBexkISKVS+97e3u1LsU0oAo67Go3G1i/pCZjN5t3Nzc0H/zPzPlH/ip8EWvbQYrHs4hwWmN3e3n62traGfZy7MtbX12fYbPYTIKIQOzs7C6urq/cgINVWVlaO4EtjEXq9nken06mksgMZtJthtVp5xNzcHBsEIEWu0Wg0RKVS2USz2WTigFx6hPCkMTfRarXgB6WQzd/j63Q6bdK+nB7j0KnRaCCCIMpTE4D2oEql8m1qAvV6/VSr1U5PIJvN+qFjv6fyBIVC4ZfD4XgJAmekC9RqNZROp1+FQqESCCDSBWCVO1EoFC8wOQZpAnjm0Wj0O/xX94H4HNAzotvtNnreFU6lUgllMplAMpnclcvlp8NURC6Xi8BLGc5N9NvtNqpWq6hcLqN8Pn8OLUkAMe/g4EAOG4WzizcTJpPpA6zFIpfL9Ra2I45/IRgM2lKp1LtisXjs9XpvHR4eHimVythF4n78BwAA//8r8OPFAAAABklEQVQDAPCY8Oae0TJxAAAAAElFTkSuQmCC\") 1 23, default";function injectStyle(){var style=document.createElement("style");var ANY=":not(#__cwhr_)";var MODE="html[data-cwhr-mode]";var COMPOSING=MODE+"[data-cwhr-composing]";var AIM="html[data-cwhr-aim]";style.textContent="."+SEL_CLASS+"{outline:1px solid hsl(40 70% 40%) !important;outline-offset:0;}"+MODE+ANY+","+MODE+" "+ANY+"{cursor:"+BUBBLE_CURSOR+" !important;}"+COMPOSING+ANY+","+COMPOSING+" "+ANY+"{cursor:default !important;}"+AIM+ANY+","+AIM+" "+ANY+"{cursor:"+BUBBLE_CURSOR+" !important;}";(document.head||document.documentElement).appendChild(style);}function isUnique(sel){try{return document.querySelectorAll(sel).length===1;}catch(e){return false;}}function hasInvisibles(s){for(var i=0;i<s.length;i++){var c=s.codePointAt(i);if(c>0xffff)i++;if(c<=0x1f||c===0x061c||c===0x070f||c===0xad||(c>=0x7f&&c<=0x9f)||c===0x115f||c===0x1160||c===0x180e||(c>=0x200b&&c<=0x200f)||(c>=0x202a&&c<=0x202e)||(c>=0x2060&&c<=0x2064)||(c>=0x2066&&c<=0x2069)||c===0x3164||c===0xfeff||(c>=0xfff9&&c<=0xfffb)||c===0xffa0||(c>=0xe0000&&c<=0xe007f)){return true;}}return false;}function escapeAttr(v){return String(v).replace(/\\/g,"\\\\").replace(/"/g,'\\"');}function selectorFor(el){if(el.id&&!hasInvisibles(el.id)&&isUnique("#"+CSS.escape(el.id))){return"#"+CSS.escape(el.id);}for(var i=0;i<el.attributes.length;i++){var attr=el.attributes[i];if(attr.name.indexOf("data-")===0&&attr.value&&!hasInvisibles(attr.value)){var dataSel="["+attr.name+'="'+escapeAttr(attr.value)+'"]';if(isUnique(dataSel))return dataSel;}}var parts=[];var cur=el;while(cur&&cur!==document.body&&cur.nodeType===1&&parts.length<10){var sel=cur.tagName.toLowerCase();var parent=cur.parentElement;if(parent){var sameTag=[];for(var c=0;c<parent.children.length;c++){if(parent.children[c].tagName===cur.tagName)sameTag.push(parent.children[c]);}if(sameTag.length>1){sel+=":nth-of-type("+(sameTag.indexOf(cur)+1)+")";}}parts.unshift(sel);if(parent&&parent.id&&!hasInvisibles(parent.id)&&isUnique("#"+CSS.escape(parent.id))){parts.unshift("#"+CSS.escape(parent.id));return parts.join(" > ");}cur=parent;}if(cur===document.body){parts.unshift("body");return parts.join(" > ");}return":not(*)";}function descriptorFor(el){var tag="<"+el.tagName.toLowerCase()+">";var idPart=el.id?" #"+el.id:"";var text=visibleText(el).slice(0,60);var textPart=text?' "'+text+'"':"";var section=el.parentElement;while(section&&(!section.id||section.id.indexOf("artifacts-component-root")===0)){section=section.parentElement;}var sectionPart=section&&section.id?" in #"+section.id:"";return(tag+idPart+textPart+sectionPart).slice(0,400);}function textOffset(node,offset){var body=document.body;if(!body)return-1;try{var pre=document.createRange();pre.selectNodeContents(body);pre.setEnd(node,offset);return pre.toString().length;}catch(e){return-1;}}function rangeForOffsets(start,end){var body=document.body;if(!body)return null;var walker=document.createTreeWalker(body,NodeFilter.SHOW_TEXT);var acc=0;var range=document.createRange();var haveStart=false;var t;while((t=walker.nextNode())){var next=acc+t.length;if(!haveStart&&start<next){range.setStart(t,start-acc);haveStart=true;}if(haveStart&&end<=next){range.setEnd(t,end-acc);return range;}acc=next;}return null;}function locateQuote(text,q){var ex=q.exact;if(!ex)return null;var hint=q.startOffset>=0?q.startOffset:0;if(text.slice(hint,hint+ex.length)===ex){return{start:hint,end:hint+ex.length};}var best=-1;var bestScore=-1;var bestDist=Infinity;var scanned=0;for(var idx=text.indexOf(ex);idx!==-1&&++scanned<=1000;idx=text.indexOf(ex,idx+1)){var before=text.slice(Math.max(0,idx-CONTEXT_LEN),idx);var after=text.slice(idx+ex.length,idx+ex.length+CONTEXT_LEN);var sc=0;for(var i=1;i<=q.prefix.length&&i<=before.length;i++){if(q.prefix[q.prefix.length-i]!==before[before.length-i])break;sc++;}for(var j=0;j<q.suffix.length&&j<after.length;j++){if(q.suffix[j]!==after[j])break;sc++;}var dist=Math.abs(idx-hint);if(sc>bestScore||(sc===bestScore&&dist<bestDist)){best=idx;bestScore=sc;bestDist=dist;}}return best===-1?null:{start:best,end:best+ex.length};}function collectLineRects(range,cap){var out=[];var rects=range.getClientRects();for(var i=0;i<rects.length&&out.length<cap;i++){var r=rects[i];if(r.width>0&&r.height>0){out.push(scaledBox(r));}}return out;}function reportTextSel(full,alt){if(!port)return;var sel=window.getSelection();var r=sel&&!sel.isCollapsed&&sel.rangeCount>0?sel.getRangeAt(0):null;if(!r||!document.body||!document.body.contains(r.commonAncestorContainer)){if(hasTextSel){hasTextSel=false;port.postMessage({type:"textClear"});}return;}hasTextSel=true;var br=r.getBoundingClientRect();var msg={type:"textCapture",rect:scaledBox(br),lineRects:collectLineRects(r,80),};if(full){var live=document.body.textContent||"";var so=textOffset(r.startContainer,r.startOffset);var eo=textOffset(r.endContainer,r.endOffset);if(so<0||eo<0||eo<=so){hasTextSel=false;port.postMessage({type:"textClear"});return;}var capped=Math.min(eo,so+EXACT_CAP);if(capped<eo){var hc=live.charCodeAt(capped-1);if(hc>=0xd800&&hc<=0xdbff)capped--;}if(capped<=so){port.postMessage(msg);return;}var pStart=Math.max(0,so-CONTEXT_LEN);var pc=live.charCodeAt(pStart);if(pc>=0xdc00&&pc<=0xdfff)pStart++;var sEnd=Math.min(live.length,capped+CONTEXT_LEN);if(sEnd<live.length){var sc=live.charCodeAt(sEnd-1);if(sc>=0xd800&&sc<=0xdbff)sEnd--;}msg.exact=live.slice(so,capped);msg.prefix=live.slice(pStart,so);msg.suffix=live.slice(capped,sEnd);msg.startOffset=so;msg.endOffset=capped;msg.alt=alt===true;}port.postMessage(msg);}function clearSelection(){if(selected){selected.classList.remove(SEL_CLASS);selected=null;}}var cursorPending=false;var cursorX=-1;var cursorY=-1;function flushCursor(){cursorPending=false;if(!port)return;var hover=null;if(hoverEl&&hoverEl.nodeType===1&&hoverEl!==document.body&&hoverEl!==document.documentElement){var r=hoverEl.getBoundingClientRect();if(r.width>0||r.height>0){hover=scaledBox(r);}}port.postMessage({type:"cursor",x:scaled(cursorX),y:scaled(cursorY),hover:hover});}function scheduleCursor(){if(!cursorPending){cursorPending=true;requestAnimationFrame(flushCursor);}}function isField(t){return!!t&&(t.isContentEditable===true||t.tagName==="INPUT"||t.tagName==="TEXTAREA"||t.tagName==="SELECT");}function aims(ev){return altLive&&!mode&&!overField&&ev.altKey&&!ev.ctrlKey&&!ev.metaKey&&!ev.shiftKey&&!document.pointerLockElement&&!document.fullscreenElement;}function setAiming(on){if(on===aiming)return;aiming=on;document.documentElement.toggleAttribute("data-cwhr-aim",on);if(!on&&!mode)hideHover();}function deepTarget(ev){return ev.composedPath?ev.composedPath()[0]:ev.target;}function onAltKey(ev){if(altPress)return;setAiming(!!pointerEl&&aims(ev));if(aiming){hoverEl=pointerEl;cursorX=cursorY=0;scheduleCursor();}}function onMouseDown(ev){overField=isField(deepTarget(ev));altPress=ev.button===0&&aims(ev);if(!altPress)return;window.focus();var s=window.getSelection();if(s&&!s.containsNode(ev.target,true))s.removeAllRanges();}function onMouseMove(ev){pointerEl=ev.target;if(!(ev.buttons&1)){altPress=false;overField=isField(deepTarget(ev));setAiming(aims(ev));}if(!(mode||aiming)||!port)return;var de=document.documentElement;if(ev.clientX>=de.clientWidth||ev.clientY>=de.clientHeight){cursorX=-1;cursorY=-1;hoverEl=null;scheduleCursor();return;}cursorX=ev.clientX;cursorY=ev.clientY;hoverEl=ev.target;scheduleCursor();}function hideHover(){cursorX=-1;cursorY=-1;hoverEl=null;scheduleCursor();}function onMouseLeave(){pointerEl=null;setAiming(false);if(mode&&port)hideHover();}function onClick(ev){if(!port)return;var alt=altPress&&!mode&&ev.detail>0;altPress=false;if(!mode&&!alt){var s=window.getSelection();if(!s||s.isCollapsed)port.postMessage({type:"clickAway"});return;}ev.preventDefault();ev.stopImmediatePropagation();if(alt&&tookWords)return;var el=ev.target;if(!el||el.nodeType!==1||el===document.documentElement)return;if(el===document.body&&el.firstElementChild){}clearSelection();selected=el;el.classList.add(SEL_CLASS);var rect=el.getBoundingClientRect();var pinX=rect.width>0?(ev.clientX-rect.left)/ rect.width:0.5;var pinY=rect.height>0?(ev.clientY-rect.top)/ rect.height:0.5;port.postMessage({type:"capture",selector:selectorFor(el).slice(0,1000),textHint:visibleText(el).slice(0,300),descriptor:descriptorFor(el),pinX:Math.min(1,Math.max(0,pinX)),pinY:Math.min(1,Math.max(0,pinY)),clientX:scaled(ev.clientX),clientY:scaled(ev.clientY),rectLeft:scaled(rect.left),rectTop:scaled(rect.top),alt:alt,});}var keyEl=null;var keyAt=-1;function collectBlocks(el,out){for(var c=el.firstElementChild;c&&out.length<2000;c=c.nextElementSibling){var drawn=c.getClientRects().length>0;var own=/^(tr|img|svg|canvas|video|iframe|input|select|textarea|button|pre)$/i.test(c.tagName);for(var n=c.firstChild;n&&!own;n=n.nextSibling)own=n.nodeType===3&&/\S/.test(n.data);if(drawn&&own)out.push(c);var inner=!own||c.querySelector("p,h1,h2,h3,h4,h5,h6,li")?c:null;if(inner&&(drawn||getComputedStyle(c).display==="contents"))collectBlocks(inner,out);}return out;}function step(by){if(!mode||by===null)return onMouseLeave();var blocks=collectBlocks(document.body,[]);var i=blocks.indexOf(keyEl);if(i<0&&keyEl)i=keyAt;if(i<0)i=blocks.findIndex(function(b){return b.getBoundingClientRect().top>=0;});else i+=by;i=Math.max(0,Math.min(blocks.length-1,i));keyEl=hoverEl=blocks[i]||null;keyAt=i;if(!keyEl)return;keyEl.scrollIntoView({block:"nearest",inline:"nearest",behavior:"instant"});cursorX=cursorY=0;scheduleCursor();var tag=keyEl.tagName.toLowerCase();var label=keyEl.getAttribute("aria-label");var drawn=tag==="svg"||tag==="canvas"||keyEl.getAttribute("role")==="img";var text=(drawn&&label)||visibleText(keyEl)||keyEl.getAttribute("alt")||label||"";port.postMessage({type:"block",text:text.slice(0,300),tag:tag,index:i,count:blocks.length});}function pick(){if(!mode||!keyEl||!keyEl.isConnected)return;var r=keyEl.getBoundingClientRect();var nothing=function(){};onClick({target:keyEl,clientX:Math.max(0,r.left)+Math.min(12,r.width/ 2),clientY:Math.max(0,r.top)+Math.min(12,r.height/ 2),preventDefault:nothing,stopImmediatePropagation:nothing,});}function reportRects(){rafPending=false;if(!port)return;if(selected){var sr=scaledBox(selected.getBoundingClientRect());port.postMessage({type:"selRect",left:sr.x,top:sr.y,w:sr.w,h:sr.h,found:(sr.w>0||sr.h>0)&&document.documentElement.contains(selected),});}var rects=[];for(var i=0;i<pins.length;i++){var p=pins[i];var el=null;try{el=document.querySelector(p.selector);}catch(e){el=null;}if(!el){rects.push({id:p.id,x:0,y:0,found:false});continue;}var r=el.getBoundingClientRect();if(r.width===0&&r.height===0){rects.push({id:p.id,x:0,y:0,found:false});continue;}rects.push({id:p.id,x:scaled(r.left+p.pinX*r.width),y:scaled(r.top+p.pinY*r.height),found:true,});}var quoteRects=[];if(quotes.length>0){var live=null;for(var qi=0;qi<quotes.length;qi++){var q=quotes[qi];var qr=quoteRanges[q.id];if(qr===undefined){if(live===null){live=(document.body&&document.body.textContent)||"";}var loc=locateQuote(live,q);qr=(loc&&rangeForOffsets(loc.start,loc.end))||null;quoteRanges[q.id]=qr;}var qlr=qr?collectLineRects(qr,80):[];quoteRects.push(qlr.length>0?{id:q.id,found:true,lineRects:qlr}:{id:q.id,found:false,lineRects:[]});}}if(revealId!==null&&!revealed&&reveal())return reportRects();sentScrollY=window.scrollY||0;port.postMessage({type:"rects",rects:rects,quoteRects:quoteRects,scrollY:sentScrollY,reveal:revealId,});}var revealId=null;var revealed=false;function endReveal(){revealId=null;}function revealAgain(){revealed=false;scheduleRects();}function reveal(){var pin=pins.find(function(p){return p.id===revealId;});var range=quoteRanges[revealId];var el=null;try{el=pin?document.querySelector(pin.selector):range&&range.startContainer.parentElement;}catch(e){return;}if(!el||(pin?el:range).getBoundingClientRect().height===0)return;revealed=true;function spot(){var r=(pin?el:range).getBoundingClientRect();return{x:r.left+(pin?pin.pinX*r.width:1),y:r.top+(pin?pin.pinY*r.height:1),};}var at=spot();if(el.contains(document.elementFromPoint(at.x,at.y)))return;function centre(scroller,style,r){var p=spot();var locked=/hidden|clip/;var movesX=!locked.test(style.overflowX)&&(p.x<r.left||p.x>r.right);scroller.scrollBy({left:movesX?p.x-(r.left+r.right)/ 2:0,top:locked.test(style.overflowY)?0:p.y-(r.top+r.bottom)/ 2,behavior:"instant",});}var root=document.documentElement;for(var box=el;box!==root;box=box.parentElement){var own=getComputedStyle(box);if(box!==el||!pin)centre(box,own,box.getBoundingClientRect());if(own.position==="fixed")return true;}var page=getComputedStyle(root).overflow==="visible"?document.body:root;centre(window,getComputedStyle(page),new DOMRect(0,0,window.innerWidth,window.innerHeight));return true;}function scheduleRects(){if(rafPending)return;rafPending=true;var done=false;function run(){if(done)return;done=true;reportRects();}requestAnimationFrame(run);setTimeout(run,150);}var sentScrollY=0;function scheduleAnchoredRects(){if(selected||pins.length>0||quotes.length>0)scheduleRects();}function setMode(on){mode=!!on;setAiming(false);document.documentElement.toggleAttribute("data-cwhr-mode",mode);if(!mode){hoverEl=keyEl=null;if(altLive)hideHover();clearSelection();}}function setComposing(open){document.documentElement.toggleAttribute("data-cwhr-composing",!!open);}function onPortMessage(ev){var data=ev.data;if(!data)return;if(data.type==="mode")setMode(data.on);else if(data.type==="composing")setComposing(data.open);else if(data.type==="chordLive")chordLive=!!data.on;else if(data.type==="alt"){altLive=!!data.on;altText=!!data.text;setAiming(false);}else if(data.type==="step")step(data.by);else if(data.type==="pick")pick();else if(data.type==="reveal"){revealId=data.id;revealed=false;reportRects();}else if(data.type==="pins"){pins=Array.isArray(data.pins)?data.pins:[];scheduleRects();}else if(data.type==="quotes"){quotes=Array.isArray(data.quotes)?data.quotes:[];quoteRanges=Object.create(null);scheduleRects();}else if(data.type==="clearSelection"){clearSelection();}else if(data.type==="clearTextSel"){var ts=window.getSelection();if(ts)ts.removeAllRanges();if(hasTextSel)port.postMessage({type:"textClear"});hasTextSel=false;}else if(data.type==="restoreScroll"){var ry=Number(data.y);if(isFinite(ry)&&ry>0){window.scrollTo(0,ry);window.addEventListener("load",function(){window.scrollTo(0,ry);});}}}function start(){injectStyle();var channel=new _MessageChannel();port=channel.port1;port.onmessage=onPortMessage;_topPost({type:READY_TYPE,token:"263bb70b-341b-4c5a-aa52-7ccb646563e3"},"*",[channel.port2]);document.addEventListener("mousemove",onMouseMove,true);document.documentElement.addEventListener("mouseleave",onMouseLeave);document.addEventListener("click",onClick,true);function onSelCommit(){reportTextSel(true);}document.addEventListener("mousedown",onMouseDown,true);document.addEventListener("mouseup",function(){var s=window.getSelection();tookWords=altPress&&altText&&!!s&&/\S/.test(s.toString());reportTextSel(true,tookWords);},true);document.addEventListener("dragstart",function(ev){if(altPress)ev.preventDefault();},true);document.addEventListener("keyup",onSelCommit,true);document.addEventListener("keyup",onAltKey,true);document.addEventListener("keydown",onAltKey,true);window.addEventListener("blur",function(){setAiming(false);});document.addEventListener("selectionchange",function(){var s=window.getSelection();if(hasTextSel&&(!s||s.isCollapsed))reportTextSel(false);});document.addEventListener("keydown",function(ev){if(ev.key==="Escape"&&port)port.postMessage({type:"dismiss"});if(chordLive&&port&&ev.altKey){var editable=isField(deepTarget(ev));if(!editable&&ev.code==="KeyC"&&!ev.metaKey&&!ev.ctrlKey&&!ev.shiftKey)ev.preventDefault();if(!ev.repeat){port.postMessage({type:"chord",key:ev.key,code:ev.code,meta:ev.metaKey,ctrl:ev.ctrlKey,shift:ev.shiftKey,composing:ev.isComposing===true,editable:editable,});}}},true);var textSelPending=false;function scheduleTextSel(){if(textSelPending)return;textSelPending=true;requestAnimationFrame(function(){textSelPending=false;reportTextSel(false);});}function onLayoutChange(){scheduleRects();if((mode||aiming)&&hoverEl)scheduleCursor();if(hasTextSel)scheduleTextSel();}window.addEventListener("scroll",onLayoutChange,true);window.addEventListener("resize",onLayoutChange);window.addEventListener("resize",revealAgain);window.addEventListener("load",revealAgain);["wheel","pointerdown","mousedown","keydown"].forEach(function(type){window.addEventListener(type,endReveal,{capture:true,passive:true});});var observer=new MutationObserver(function(){quoteRanges=Object.create(null);scheduleAnchoredRects();if(hasTextSel)scheduleTextSel();});function observe(){if(document.body)observer.observe(document.body,{childList:true,subtree:true});}if(document.body)observe();else document.addEventListener("DOMContentLoaded",observe);setInterval(function(){if((window.scrollY||0)!==sentScrollY)scheduleRects();else scheduleAnchoredRects();},2000);}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",start);}else{start();}})();
+</script><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Diario Trekking ⛰️</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&amp;family=Bitter:wght@500;700&amp;display=swap" rel="stylesheet">
+<style>
+:root{--g:#6aa127;--g2:#4d7a1a;--lime:#a7d65b;--forest:#1e2b16;--forest2:#2c3d21;--cream:#f4f1e8;--panel:#fffdf8;--fg:#1e2b16;--mut:#6d7464;--line:#e3dfd2}
+*{box-sizing:border-box}
+body{margin:0;font-family:Inter,system-ui,Arial,sans-serif;color:var(--fg);background-color:var(--cream);
+background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='420' height='420' viewBox='0 0 420 420'%3E%3Cg fill='none' stroke='%236aa127' stroke-opacity='.09' stroke-width='1.2'%3E%3Cpath d='M-20 210c60-80 140-90 210-40s150 40 250-30'/%3E%3Cpath d='M-20 240c70-70 150-80 215-30s145 45 245-25'/%3E%3Cpath d='M-20 270c80-60 160-70 220-20s140 50 240-20'/%3E%3Cpath d='M-20 300c90-50 170-60 225-10s135 55 235-15'/%3E%3Cpath d='M-20 180c50-90 130-100 205-50s155 35 255-35'/%3E%3Cpath d='M-20 150c40-100 120-110 200-60s160 30 260-40'/%3E%3Cellipse cx='300' cy='90' rx='60' ry='28'/%3E%3Cellipse cx='300' cy='90' rx='38' ry='16'/%3E%3Cellipse cx='300' cy='90' rx='16' ry='6'/%3E%3C/g%3E%3C/svg%3E")}
+.hero{position:relative;color:#fff;background:linear-gradient(180deg,#9fc7d9 0%,#d9e7c9 55%,#cfe0b0 100%);overflow:hidden;min-height:260px}
+.hero svg{position:absolute;bottom:0;left:0;width:100%;height:100%}
+.hero .in{position:relative;max-width:1200px;margin:0 auto;padding:34px 20px 70px}
+.hero h1{font-family:Bitter,Georgia,serif;font-weight:700;font-size:40px;margin:0;color:#fff;text-shadow:0 2px 12px rgba(20,35,10,.45)}
+.hero p{margin:8px 0 0;font-size:15px;max-width:720px;text-shadow:0 1px 6px rgba(20,35,10,.6)}
+.wrap{max-width:1200px;margin:-48px auto 0;padding:0 20px 30px;position:relative}
+h2{font-family:Bitter,Georgia,serif;font-size:19px;margin:0 0 4px;color:var(--forest)}
+.sub{color:var(--mut);font-size:13px;margin:0 0 12px}
+.bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;background:var(--forest);color:#e9efdf;border-radius:14px;padding:12px 16px;margin-bottom:16px;font-size:13px;box-shadow:0 8px 24px rgba(30,43,22,.25)}
+.bar label{display:inline-flex;align-items:center;gap:6px}
+.bar .grp{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.bar .sep{width:1px;height:22px;background:#4a5a3d}
+.btn{background:var(--g);color:#fff;border:0;border-radius:999px;padding:9px 16px;cursor:pointer;font-size:13px;font-weight:600}
+.btn:hover{background:var(--lime);color:var(--forest)}
+.btn.ghost{background:#e3dfd2;color:var(--forest)}
+select{padding:6px 10px;border-radius:999px;border:0;font-size:13px;background:#fff;color:var(--fg)}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:16px}
+.card,.tile{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px;box-shadow:0 2px 10px rgba(30,43,22,.06)}
+.tile{border-top:4px solid var(--g)}
+.tile .l{font-size:12px;color:var(--mut);text-transform:uppercase;letter-spacing:.04em}.tile .v{font-family:Bitter,Georgia,serif;font-size:32px;color:var(--forest)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:16px;margin-bottom:16px}
+#map{height:540px;border-radius:12px}
+.tbl{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{background:var(--forest2);color:#eef3e4;font-weight:600;position:sticky;top:0}
+tr:hover td{background:#f1f6e8}
+td.n{text-align:right;font-variant-numeric:tabular-nums}td.w{white-space:normal;min-width:240px}
+.pill{border-radius:99px;padding:2px 9px;font-size:12px;background:#e8f2d8;color:var(--g2);font-weight:600}
+.lk{display:inline-block;padding:3px 9px;border-radius:999px;font-size:12px;text-decoration:none;font-weight:600;margin-right:4px}
+.lk.walk{background:var(--g);color:#fff}.lk.car{background:#e3dfd2;color:var(--forest)}.lk.pin{border:1px solid var(--line);color:var(--forest)}
+.legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12px;color:var(--mut);margin-top:10px}.legend i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px}
+.note{font-size:12px;color:var(--mut)}
+.badge{display:inline-block;font-size:11px;padding:1px 7px;border-radius:99px;background:#e8f2d8;color:#4d7a1a;font-weight:600;margin-left:4px}
+.badge.w{background:#dde9f5;color:#2e6f9e}.badge.x{background:#f6e3d3;color:#a0521a}
+.count{font-size:12px;color:var(--mut);margin-left:6px;font-weight:400}
+.modal{position:fixed;inset:0;background:rgba(20,30,15,.55);display:flex;align-items:flex-start;justify-content:center;z-index:2000;overflow:auto;padding:30px 12px}
+.modal[hidden]{display:none}
+.mbox{background:var(--panel);border-radius:16px;max-width:720px;width:100%;padding:22px;box-shadow:0 20px 50px rgba(0,0,0,.3)}
+.mbox h3{font-family:Bitter,Georgia,serif;margin:0 0 4px;color:var(--forest)}
+.fgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px 14px;margin:14px 0}
+.fgrid label{display:flex;flex-direction:column;font-size:12px;color:var(--mut);gap:4px}
+.fgrid input,.fgrid select{padding:8px 10px;border:1px solid var(--line);border-radius:8px;font-size:14px;color:var(--fg);background:#fff}
+.fgrid .full{grid-column:1/-1}
+.mact{display:flex;gap:10px;justify-content:flex-end}
+.mini{border:0;background:none;cursor:pointer;font-size:14px;padding:2px 4px}
+#pending{color:#ffd27a;font-weight:600}
+.leaflet-popup-content{font-family:Inter,Arial,sans-serif;font-size:13px}
+</style>
+</head>
+<body id="artifacts-component-root-html">
+<header class="hero"><svg viewBox="0 0 1440 260" preserveAspectRatio="none" aria-hidden="true">
+<path d="M0 170 L120 110 L210 150 L330 70 L420 120 L520 60 L610 105 L720 40 L800 95 L900 55 L1010 115 L1110 65 L1220 120 L1330 80 L1440 125 V260 H0Z" fill="#7d9c86" opacity=".55"></path>
+<path d="M720 40 L748 62 L736 60 L725 70 L712 58 L700 62Z M330 70 L352 88 L338 86 L328 95 L318 85 L310 88Z" fill="#fff" opacity=".85"></path>
+<path d="M0 200 L150 140 L260 185 L380 120 L500 175 L640 110 L760 170 L880 125 L1000 180 L1120 130 L1260 185 L1440 145 V260 H0Z" fill="#4d6b3c" opacity=".85"></path>
+<path d="M0 230 L180 185 L340 225 L520 180 L700 228 L880 190 L1060 232 L1240 195 L1440 225 V260 H0Z" fill="#2c3d21"></path>
+</svg><div class="in"><h1>Diario Trekking ⛰️</h1><p id="lead"></p></div></header>
+<div class="wrap">
+<div class="bar">
+  <div class="grp">🚗 Auto da Brescia <select id="fAuto"><option value="">Tutte</option><option value="1">≤ 1 h</option><option value="1.5">≤ 1 h 30</option><option value="2">≤ 2 h</option><option value="2.5">≤ 2 h 30</option><option value="99">&gt; 2 h 30</option></select></div>
+  <div class="grp">📏 Lunghezza A/R <select id="fKm"><option value="">Tutte</option><option value="0-8">≤ 8 km</option><option value="8-12">8–12 km</option><option value="12-16">12–16 km</option><option value="16-999">&gt; 16 km</option></select></div>
+  <div class="grp">⛰️ Dislivello <select id="fUp"><option value="">Tutti</option><option value="0-500">≤ 500 m</option><option value="500-800">500–800 m</option><option value="800-1200">800–1.200 m</option><option value="1200-9999">&gt; 1.200 m</option></select></div>
+  <div class="grp">❄️ <select id="fWin"><option value="">Tutte le stagioni</option><option value="1">Fattibili d'inverno</option></select></div>
+  <span class="sep"></span>
+  <div class="grp">Anno <select id="fAnno"></select> Zona <select id="fZona"></select></div>
+  <label><input type="checkbox" id="fPro" checked=""> prossimi sulla mappa</label>
+  <button class="btn ghost" id="fReset" type="button">Azzera filtri</button>
+  <span style="flex:1"></span>
+  <button class="btn" id="bAdd" type="button">➕ Aggiungi</button>
+  <button class="btn" id="bSave" type="button">💾 Salva file</button> <span id="pending"></span>
+</div>
+<div class="tiles" id="tiles"></div>
+<div class="card" style="margin-bottom:16px"><h2>Mappa</h2><p class="sub">Cerchio pieno = uscita fatta (più grande = più visite) · cerchio tratteggiato = prossimo trekking. Tocca un punto: 🥾 apre su Mapy il percorso <b>andata e ritorno</b> dal parcheggio, 🚗 la strada da Brescia.</p><div id="map"></div><div class="legend" id="legend"></div></div>
+<div class="card" style="margin-bottom:16px"><h2>Prossimi trekking <span class="count" id="cntP"></span></h2><p class="sub">Lista "Da fare", proposte e uscite invernali. Km, dislivello e quota massima sono quelli del percorso andata/ritorno calcolato da Mapy; il tempo d'auto è quello di Mapy da Brescia, senza traffico.</p><div class="tbl"><table id="tP"></table></div></div>
+<div class="grid">
+  <div class="card"><h2>Uscite e dislivello per anno</h2><canvas id="cAnni" height="220"></canvas></div>
+  <div class="card"><h2>Quote raggiunte nel tempo</h2><canvas id="cQuote" height="220"></canvas></div>
+</div>
+<div class="grid">
+  <div class="card"><h2>Mete a cui torni di più</h2><canvas id="cMete" height="260"></canvas></div>
+  <div class="card"><h2>Uscite per zona</h2><canvas id="cZone" height="260"></canvas></div>
+</div>
+<div class="card" style="margin-bottom:16px"><h2>Uscite fatte <span class="count" id="cntU"></span></h2><p class="sub">Filtrate con tutti i menu sopra. Km e D+ del percorso A/R su Mapy; dove la nota dice "tuo dato" vale il tuo.</p><div class="tbl"><table id="tU"></table></div></div>
+<p class="note">Percorsi verificati su Mapy.com: ogni link apre il giro partenza → meta → partenza con l'opzione "escursionismo" (preferisce i sentieri segnati). Su Mapy puoi trascinare i punti, salvarlo nel tuo account o esportare il GPX. I parcheggi sono punti indicativi: controllali prima di partire. Stato di sentieri, neve e rifugi va sempre verificato prima dell'uscita.</p>
+</div>
+<div class="modal" id="mod" hidden=""><div class="mbox">
+<h3 id="mTitle">Aggiungi un trekking</h3>
+<p class="sub">Coordinate: su Mapy tasto destro sul punto → copia le coordinate e incollale qui (es. 46.30306N, 10.56954E). Se le inserisci, la dashboard crea da sola il link al percorso andata e ritorno.</p>
+<div class="fgrid">
+<label>Tipo<select id="iTipo"><option value="fatto">✔ Fatto</option><option value="prog">📅 In programma</option></select></label>
+<label id="lData">Data<input type="date" id="iData"></label>
+<label class="full">Nome<input id="iNome" placeholder="es. Rif. Longo – Lago del Diavolo"></label>
+<label>Zona<input id="iZona" list="zoneList" placeholder="es. Orobie"></label>
+<label>Partenza (nome)<input id="iPart" placeholder="es. Carona"></label>
+<label>Coordinate partenza<input id="iPS" placeholder="46.02139N, 9.78285E"></label>
+<label>Coordinate meta<input id="iPM" placeholder="46.04377N, 9.87050E"></label>
+<label>Km andata/ritorno<input id="iKm" type="number" step="0.1"></label>
+<label>Dislivello + (m)<input id="iUp" type="number"></label>
+<label>Quota max (m)<input id="iMax" type="number"></label>
+<label>Auto da Brescia (h, es. 1.5)<input id="iAuto" type="number" step="0.05"></label>
+<label>Difficoltà<select id="iDiff"><option>T</option><option selected="">E</option><option>EE</option><option>EEA</option><option>EE / F</option><option>F (ghiacciaio)</option></select></label>
+<label>Stagione<input id="iStag" placeholder="es. giu–ott"></label>
+<label><span><input type="checkbox" id="iInv"> Fattibile d'inverno</span></label>
+<label class="full">Note<input id="iNote"></label>
+</div>
+<p class="note">Km e dislivello: aprili dal link 🥾 su Mapy (li trovi nel profilo altimetrico) oppure lasciali vuoti.</p>
+<div class="mact"><button class="btn ghost" id="mCancel" type="button">Annulla</button><button class="btn" id="mOk" type="button">Salva</button></div>
+</div></div>
+<datalist id="zoneList"></datalist>
+<script id="dati" type="application/json">{"saved":1798538986294,"U":[{"data":"2020-08-25","fine":"","anno":"2020","nome":"Rif. Angelino Bozzi","meta":"Bozzi","zona":"Alta Valcamonica","partenza":"Case di Viso","quota_partenza":1762,"quota_max":2478,"dislivello":708,"km":8.8,"difficolta":"E","nota":"","auto_h":2,"inverno":false,"s":[46.29982,10.54997],"w":[[46.30306,10.56954]]},{"data":"2020-08-27","fine":"","anno":"2020","nome":"Lago Aviolo","meta":"Aviolo","zona":"Adamello","partenza":"Val Paghera (Vezza d'Oglio)","quota_partenza":1276,"quota_max":1940,"dislivello":685,"km":8.3,"difficolta":"E","nota":"","auto_h":1.67,"inverno":false,"s":[46.21845,10.40655],"w":[[46.19457,10.41288]]},{"data":"2021-07-10","fine":"","anno":"2021","nome":"Lago Aviolo","meta":"Aviolo","zona":"Adamello","partenza":"Val Paghera (Vezza d'Oglio)","quota_partenza":1276,"quota_max":1940,"dislivello":685,"km":8.3,"difficolta":"E","nota":"","auto_h":1.67,"inverno":false,"s":[46.21845,10.40655],"w":[[46.19457,10.41288]]},{"data":"2022-03-27","fine":"","anno":"2022","nome":"Cascate di Val Vertova","meta":"Val Vertova","zona":"Orobie","partenza":"Vertova","quota_partenza":403,"quota_max":710,"dislivello":342,"km":13.7,"difficolta":"T","nota":"","auto_h":0.93,"inverno":true,"s":[45.81022,9.85351],"w":[[45.8317,9.78725]]},{"data":"2022-07-12","fine":"","anno":"2022","nome":"Rif. Lissone + Baita Adamè","meta":"Lissone-Adamè","zona":"Adamello","partenza":"Malga Lincino","quota_partenza":1591,"quota_max":2110,"dislivello":519,"km":9.8,"difficolta":"E","nota":"","auto_h":1.52,"inverno":false,"s":[46.08386,10.48684],"w":[[46.10272,10.51917]]},{"data":"2022-07-27","fine":"","anno":"2022","nome":"Rif. Tita Secchi – Lago della Vacca","meta":"Tita Secchi","zona":"Adamello","partenza":"Gaver","quota_partenza":1473,"quota_max":2362,"dislivello":1277,"km":18.5,"difficolta":"E","nota":"","auto_h":1.98,"inverno":false,"s":[45.9295,10.473],"w":[[45.95268,10.44269]]},{"data":"2022-08-24","fine":"","anno":"2022","nome":"Lago Aviolo","meta":"Aviolo","zona":"Adamello","partenza":"Val Paghera (Vezza d'Oglio)","quota_partenza":1276,"quota_max":1940,"dislivello":685,"km":8.3,"difficolta":"E","nota":"","auto_h":1.67,"inverno":false,"s":[46.21845,10.40655],"w":[[46.19457,10.41288]]},{"data":"2022-09-10","fine":"","anno":"2022","nome":"Rif. Paolo Prudenzini","meta":"Prudenzini","zona":"Adamello","partenza":"Fabrezza","quota_partenza":1425,"quota_max":2221,"dislivello":787,"km":16.2,"difficolta":"E","nota":"","auto_h":1.53,"inverno":false,"s":[46.09489,10.43646],"w":[[46.12361,10.5018]]},{"data":"2022-09-11","fine":"","anno":"2022","nome":"Rif. Lissone + Baita Adamè","meta":"Lissone-Adamè","zona":"Adamello","partenza":"Malga Lincino","quota_partenza":1591,"quota_max":2110,"dislivello":519,"km":9.8,"difficolta":"E","nota":"","auto_h":1.52,"inverno":false,"s":[46.08386,10.48684],"w":[[46.10272,10.51917]]},{"data":"2023-06-22","fine":"","anno":"2023","nome":"Rif. Gnutti – Rif. Baitone","meta":"Gnutti-Baitone","zona":"Adamello","partenza":"Ponte del Guat (Val Malga)","quota_partenza":1531,"quota_max":2278,"dislivello":1465,"km":18,"difficolta":"EE","nota":"","auto_h":1.55,"inverno":false,"s":[46.12661,10.40852],"w":[[46.13131,10.45386],[46.12661,10.40852],[46.14082,10.43153]]},{"data":"2023-07-07","fine":"","anno":"2023","nome":"Rif. Almici – Monte Guglielmo","meta":"Almici-Guglielmo","zona":"Prealpi bresciane","partenza":"Zone","quota_partenza":985,"quota_max":1940,"dislivello":955,"km":11,"difficolta":"E","nota":"","auto_h":0.72,"inverno":true,"s":[45.76234,10.12822],"w":[[45.75585,10.16836]]},{"data":"2023-07-09","fine":"","anno":"2023","nome":"Giro dei laghi di Aprica","meta":"Laghi Aprica","zona":"Valtellina","partenza":"Aprica","quota_partenza":1384,"quota_max":2000,"dislivello":794,"km":15.8,"difficolta":"E","nota":"meta indicativa (Lago Belviso)","auto_h":1.9,"inverno":false,"s":[46.12683,10.14707],"w":[[46.09187,10.13204]]},{"data":"2023-07-13","fine":"","anno":"2023","nome":"Rif. Curò – Lago Barbellino – Rif. Barbellino","meta":"Curò-Barbellino","zona":"Orobie","partenza":"Valbondione","quota_partenza":879,"quota_max":2127,"dislivello":1335,"km":20.3,"difficolta":"E","nota":"","auto_h":1.45,"inverno":false,"s":[46.03419,10.00586],"w":[[46.07658,10.07965]]},{"data":"2023-07-26","fine":"","anno":"2023","nome":"Diga del Gleno","meta":"Gleno","zona":"Orobie","partenza":"Pianezza (Vilminore)","quota_partenza":1010,"quota_max":1560,"dislivello":574,"km":9.4,"difficolta":"T","nota":"","auto_h":1.2,"inverno":false,"s":[45.99431,10.09387],"w":[[46.01683,10.0759]]},{"data":"2023-09-17","fine":"","anno":"2023","nome":"Corna Trenta Passi da Zone","meta":"Corna Trenta Passi (Zone)","zona":"Prealpi bresciane","partenza":"Zone","quota_partenza":700,"quota_max":1230,"dislivello":803,"km":11.9,"difficolta":"E","nota":"","auto_h":0.72,"inverno":true,"s":[45.76234,10.12822],"w":[[45.77076,10.08563]]},{"data":"2023-10-01","fine":"","anno":"2023","nome":"Monte Maddalena","meta":"Maddalena","zona":"Prealpi bresciane","partenza":"Brescia (S. Gottardo)","quota_partenza":374,"quota_max":866,"dislivello":516,"km":7.2,"difficolta":"T","nota":"","auto_h":0.25,"inverno":true,"s":[45.54158,10.25022],"w":[[45.54941,10.28586]]},{"data":"2023-11-18","fine":"","anno":"2023","nome":"Lago Aviolo (neve)","meta":"Aviolo","zona":"Adamello","partenza":"Val Paghera (Vezza d'Oglio)","quota_partenza":1276,"quota_max":1940,"dislivello":685,"km":8.3,"difficolta":"E","nota":"neve","auto_h":1.67,"inverno":false,"s":[46.21845,10.40655],"w":[[46.19457,10.41288]]},{"data":"2024-02-15","fine":"","anno":"2024","nome":"Corna Trenta Passi da Vello","meta":"Corna Trenta Passi (Vello)","zona":"Prealpi bresciane","partenza":"Vello","quota_partenza":197,"quota_max":1230,"dislivello":1033,"km":6.9,"difficolta":"EE","nota":"","auto_h":0.57,"inverno":true,"s":[45.75383,10.08242],"w":[[45.77076,10.08563]]},{"data":"2024-02-23","fine":"","anno":"2024","nome":"Monte Baldo – Rif. Fiori del Baldo","meta":"Monte Baldo","zona":"Garda & Baldo","partenza":"Parcheggio sotto Rif. Fiori del Baldo","quota_partenza":1428,"quota_max":1814,"dislivello":441,"km":10.8,"difficolta":"E","nota":"","auto_h":1.28,"inverno":false,"s":[45.6745,10.8085],"w":[[45.67981,10.81684]]},{"data":"2024-07-11","fine":"","anno":"2024","nome":"Bivacco Città di Clusone","meta":"Biv. Città di Clusone","zona":"Orobie","partenza":"Passo della Presolana","quota_partenza":1289,"quota_max":2085,"dislivello":802,"km":9.2,"difficolta":"EE","nota":"","auto_h":1.22,"inverno":false,"s":[45.92921,10.09902],"w":[[45.9508,10.06273]]},{"data":"2024-07-17","fine":"","anno":"2024","nome":"Diga del Gleno","meta":"Gleno","zona":"Orobie","partenza":"Pianezza (Vilminore)","quota_partenza":1010,"quota_max":1560,"dislivello":574,"km":9.4,"difficolta":"T","nota":"","auto_h":1.2,"inverno":false,"s":[45.99431,10.09387],"w":[[46.01683,10.0759]]},{"data":"2024-07-21","fine":"","anno":"2024","nome":"Corna Trenta Passi da Zone","meta":"Corna Trenta Passi (Zone)","zona":"Prealpi bresciane","partenza":"Zone","quota_partenza":700,"quota_max":1230,"dislivello":803,"km":11.9,"difficolta":"E","nota":"","auto_h":0.72,"inverno":true,"s":[45.76234,10.12822],"w":[[45.77076,10.08563]]},{"data":"2024-08-11","fine":"","anno":"2024","nome":"Rif. Albani (Presolana)","meta":"Albani","zona":"Orobie","partenza":"Carbonera (Colere)","quota_partenza":1044,"quota_max":1931,"dislivello":909,"km":7.8,"difficolta":"E","nota":"","auto_h":1.27,"inverno":false,"s":[45.97578,10.07203],"w":[[45.96614,10.056]]},{"data":"2024-08-18","fine":"2024-08-19","anno":"2024","nome":"Rif. Bignami – Ghiacciaio Fellaria","meta":"Bignami-Fellaria","zona":"Valtellina","partenza":"Diga di Campo Moro","quota_partenza":1970,"quota_max":2385,"dislivello":405,"km":10.3,"difficolta":"E","nota":"2 giorni","auto_h":2.98,"inverno":false,"s":[46.30483,9.92723],"w":[[46.32934,9.95021]]},{"data":"2024-08-26","fine":"","anno":"2024","nome":"Rif. Coca – Lago Coca","meta":"Coca","zona":"Orobie","partenza":"Valbondione","quota_partenza":879,"quota_max":2114,"dislivello":1223,"km":10.8,"difficolta":"EE","nota":"","auto_h":1.45,"inverno":false,"s":[46.03419,10.00586],"w":[[46.06292,9.99977]]},{"data":"2024-08-29","fine":"","anno":"2024","nome":"Rif. Prudenzini – Val Salarno","meta":"Prudenzini","zona":"Adamello","partenza":"Fabrezza","quota_partenza":1425,"quota_max":2221,"dislivello":787,"km":16.2,"difficolta":"E","nota":"","auto_h":1.53,"inverno":false,"s":[46.09489,10.43646],"w":[[46.12361,10.5018]]},{"data":"2024-09-08","fine":"","anno":"2024","nome":"Rif. Lissone – Baita Adamè","meta":"Lissone-Adamè","zona":"Adamello","partenza":"Malga Lincino","quota_partenza":1591,"quota_max":2110,"dislivello":519,"km":9.8,"difficolta":"E","nota":"","auto_h":1.52,"inverno":false,"s":[46.08386,10.48684],"w":[[46.10272,10.51917]]},{"data":"2024-10-06","fine":"","anno":"2024","nome":"Cimone della Bagozza – Bivacco Corini","meta":"Bagozza-Corini","zona":"Orobie","partenza":"Passo dei Campelli (Schilpario)","quota_partenza":1980,"quota_max":2390,"dislivello":558,"km":8,"difficolta":"EE","nota":"","auto_h":1.33,"inverno":false,"s":[46.0045,10.214],"w":[[46.01158,10.25037]]},{"data":"2024-11-02","fine":"","anno":"2024","nome":"Lago Aviolo (autunno)","meta":"Aviolo","zona":"Adamello","partenza":"Val Paghera (Vezza d'Oglio)","quota_partenza":1276,"quota_max":1940,"dislivello":685,"km":8.3,"difficolta":"E","nota":"","auto_h":1.67,"inverno":false,"s":[46.21845,10.40655],"w":[[46.19457,10.41288]]},{"data":"2024-11-24","fine":"","anno":"2024","nome":"Rif. Almici – Guglielmo","meta":"Almici-Guglielmo","zona":"Prealpi bresciane","partenza":"Zone","quota_partenza":985,"quota_max":1940,"dislivello":955,"km":11,"difficolta":"E","nota":"","auto_h":0.72,"inverno":true,"s":[45.76234,10.12822],"w":[[45.75585,10.16836]]},{"data":"2024-12-31","fine":"","anno":"2024","nome":"Bivacco Città di Clusone","meta":"Biv. Città di Clusone","zona":"Orobie","partenza":"Passo della Presolana","quota_partenza":1289,"quota_max":2085,"dislivello":802,"km":9.2,"difficolta":"EE","nota":"invernale","auto_h":1.22,"inverno":false,"s":[45.92921,10.09902],"w":[[45.9508,10.06273]]},{"data":"2025-03-04","fine":"","anno":"2025","nome":"Corna Trenta Passi da Vello","meta":"Corna Trenta Passi (Vello)","zona":"Prealpi bresciane","partenza":"Vello","quota_partenza":197,"quota_max":1230,"dislivello":1033,"km":6.9,"difficolta":"EE","nota":"","auto_h":0.57,"inverno":true,"s":[45.75383,10.08242],"w":[[45.77076,10.08563]]},{"data":"2025-04-05","fine":"","anno":"2025","nome":"Rif. Chierego (Monte Baldo)","meta":"Monte Baldo","zona":"Garda & Baldo","partenza":"Parcheggio sotto Rif. Fiori del Baldo","quota_partenza":1428,"quota_max":1814,"dislivello":441,"km":10.8,"difficolta":"E","nota":"","auto_h":1.28,"inverno":false,"s":[45.6745,10.8085],"w":[[45.67981,10.81684]]},{"data":"2025-04-12","fine":"","anno":"2025","nome":"Punta dell'Orto (Iseo)","meta":"Punta dell'Orto","zona":"Prealpi bresciane","partenza":"Pilzone d'Iseo","quota_partenza":193,"quota_max":990,"dislivello":797,"km":6.2,"difficolta":"E","nota":"","auto_h":0.42,"inverno":true,"s":[45.67401,10.08015],"w":[[45.66602,10.10111]]},{"data":"2025-04-21","fine":"","anno":"2025","nome":"Monte Maddalena","meta":"Maddalena","zona":"Prealpi bresciane","partenza":"Brescia (S. Gottardo)","quota_partenza":374,"quota_max":866,"dislivello":516,"km":7.2,"difficolta":"T","nota":"","auto_h":0.25,"inverno":true,"s":[45.54158,10.25022],"w":[[45.54941,10.28586]]},{"data":"2025-05-01","fine":"","anno":"2025","nome":"Bivacco Lago di Bos","meta":"Biv. Lago di Bos","zona":"Adamello","partenza":"Fabrezza","quota_partenza":1425,"quota_max":2132,"dislivello":695,"km":8.3,"difficolta":"EE","nota":"","auto_h":1.53,"inverno":false,"s":[46.09489,10.43646],"w":[[46.09321,10.45977]]},{"data":"2025-05-24","fine":"","anno":"2025","nome":"Giro tre laghi Aprica","meta":"Laghi Aprica","zona":"Valtellina","partenza":"Aprica","quota_partenza":1384,"quota_max":2000,"dislivello":794,"km":15.8,"difficolta":"E","nota":"meta indicativa (Lago Belviso)","auto_h":1.9,"inverno":false,"s":[46.12683,10.14707],"w":[[46.09187,10.13204]]},{"data":"2025-07-15","fine":"","anno":"2025","nome":"Giro dei 5 laghi di Valgoglio","meta":"5 laghi Valgoglio","zona":"Orobie","partenza":"Valgoglio","quota_partenza":1820,"quota_max":2080,"dislivello":420,"km":9.8,"difficolta":"EE","nota":"","auto_h":1.37,"inverno":false,"s":[45.98342,9.87481],"w":[[45.99972,9.87464]]},{"data":"2025-07-19","fine":"2025-07-20","anno":"2025","nome":"Notte al Bivacco Corini – Cimone della Bagozza","meta":"Bagozza-Corini","zona":"Orobie","partenza":"Passo dei Campelli (Schilpario)","quota_partenza":1980,"quota_max":2390,"dislivello":558,"km":8,"difficolta":"EE","nota":"notte in bivacco","auto_h":1.33,"inverno":false,"s":[46.0045,10.214],"w":[[46.01158,10.25037]]},{"data":"2025-08-25","fine":"","anno":"2025","nome":"Lago Aviolo","meta":"Aviolo","zona":"Adamello","partenza":"Val Paghera (Vezza d'Oglio)","quota_partenza":1276,"quota_max":1940,"dislivello":685,"km":8.3,"difficolta":"E","nota":"","auto_h":1.67,"inverno":false,"s":[46.21845,10.40655],"w":[[46.19457,10.41288]]},{"data":"2025-09-06","fine":"2025-09-07","anno":"2025","nome":"Notte al Bivacco Città di Clusone – Rif. Olmo","meta":"Biv. Città di Clusone","zona":"Orobie","partenza":"Passo della Presolana","quota_partenza":1289,"quota_max":2085,"dislivello":802,"km":9.2,"difficolta":"EE","nota":"notte in bivacco","auto_h":1.22,"inverno":false,"s":[45.92921,10.09902],"w":[[45.9508,10.06273]]},{"data":"2025-09-29","fine":"","anno":"2025","nome":"Rif. Capanna 2000","meta":"Capanna 2000","zona":"Orobie","partenza":"Plassa (Oltre il Colle)","quota_partenza":1168,"quota_max":1968,"dislivello":792,"km":7.9,"difficolta":"E","nota":"","auto_h":1.38,"inverno":false,"s":[45.91104,9.79914],"w":[[45.9265,9.8045]]},{"data":"2025-11-13","fine":"","anno":"2025","nome":"Corna Trenta Passi da Zone (notturna)","meta":"Corna Trenta Passi (Zone)","zona":"Prealpi bresciane","partenza":"Zone","quota_partenza":700,"quota_max":1230,"dislivello":803,"km":11.9,"difficolta":"E","nota":"notturna","auto_h":0.72,"inverno":true,"s":[45.76234,10.12822],"w":[[45.77076,10.08563]]},{"data":"2025-11-14","fine":"","anno":"2025","nome":"Val di Fumo","meta":"Val di Fumo","zona":"Adamello","partenza":"Malga Bissina","quota_partenza":1810,"quota_max":1910,"dislivello":114,"km":8.7,"difficolta":"T","nota":"","auto_h":2.07,"inverno":false,"s":[46.06186,10.52667],"w":[[46.08449,10.56253]]},{"data":"2026-02-07","fine":"","anno":"2026","nome":"Rif. Colombè","meta":"Colombè","zona":"Adamello","partenza":"Paspardo","quota_partenza":1293,"quota_max":1717,"dislivello":459,"km":5.7,"difficolta":"E","nota":"","auto_h":1.32,"inverno":true,"s":[46.04413,10.37768],"w":[[46.04457,10.38434]]},{"data":"2026-03-03","fine":"","anno":"2026","nome":"Capanna Remedio","meta":"Capanna Remedio","zona":"Prealpi bresciane","partenza":"Bovegno","quota_partenza":685,"quota_max":1450,"dislivello":805,"km":14.7,"difficolta":"E","nota":"","auto_h":0.83,"inverno":true,"s":[45.79331,10.27376],"w":[[45.83548,10.28205]]},{"data":"2026-03-07","fine":"","anno":"2026","nome":"Eremo di Monte Castello (Garda)","meta":"Monte Castello","zona":"Garda & Baldo","partenza":"Gardola (Tignale)","quota_partenza":562,"quota_max":663,"dislivello":98,"km":3.7,"difficolta":"T","nota":"","auto_h":1.2,"inverno":true,"s":[45.73859,10.7205],"w":[[45.74278,10.73362]]},{"data":"2026-03-28","fine":"","anno":"2026","nome":"Santuario Madonna della Corona","meta":"Madonna della Corona","zona":"Garda & Baldo","partenza":"Brentino","quota_partenza":183,"quota_max":810,"dislivello":623,"km":5.1,"difficolta":"E","nota":"","auto_h":1.07,"inverno":true,"s":[45.64249,10.87214],"w":[[45.64959,10.85617]]},{"data":"2026-04-12","fine":"","anno":"2026","nome":"Punta Larici","meta":"Punta Larici","zona":"Garda & Baldo","partenza":"Pregasina","quota_partenza":517,"quota_max":900,"dislivello":365,"km":4.8,"difficolta":"T","nota":"","auto_h":1.72,"inverno":true,"s":[45.85165,10.82475],"w":[[45.83526,10.81632]]},{"data":"2026-04-25","fine":"","anno":"2026","nome":"Rif. Almici – Guglielmo","meta":"Almici-Guglielmo","zona":"Prealpi bresciane","partenza":"Zone","quota_partenza":985,"quota_max":1940,"dislivello":955,"km":11,"difficolta":"E","nota":"","auto_h":0.72,"inverno":true,"s":[45.76234,10.12822],"w":[[45.75585,10.16836]]},{"data":"2026-05-01","fine":"","anno":"2026","nome":"Punta Almana","meta":"Punta Almana","zona":"Prealpi bresciane","partenza":"Sale Marasino","quota_partenza":191,"quota_max":1380,"dislivello":1189,"km":14.7,"difficolta":"E","nota":"","auto_h":0.57,"inverno":true,"s":[45.71545,10.11114],"w":[[45.71351,10.15337]]},{"data":"2026-05-03","fine":"","anno":"2026","nome":"Rif. Lissone – Baita Adamè","meta":"Lissone-Adamè","zona":"Adamello","partenza":"Malga Lincino","quota_partenza":1591,"quota_max":2110,"dislivello":519,"km":9.8,"difficolta":"E","nota":"","auto_h":1.52,"inverno":false,"s":[46.08386,10.48684],"w":[[46.10272,10.51917]]},{"data":"2026-05-30","fine":"","anno":"2026","nome":"Cascate di Val Vertova","meta":"Val Vertova","zona":"Orobie","partenza":"Vertova","quota_partenza":403,"quota_max":710,"dislivello":342,"km":13.7,"difficolta":"T","nota":"","auto_h":0.93,"inverno":true,"s":[45.81022,9.85351],"w":[[45.8317,9.78725]]},{"data":"2026-07-04","fine":"","anno":"2026","nome":"Rif. Curò – Lago Barbellino – Rif. Barbellino","meta":"Curò-Barbellino","zona":"Orobie","partenza":"Valbondione","quota_partenza":879,"quota_max":2127,"dislivello":1335,"km":20.3,"difficolta":"E","nota":"","auto_h":1.45,"inverno":false,"s":[46.03419,10.00586],"w":[[46.07658,10.07965]]},{"data":"2026-07-12","fine":"","anno":"2026","nome":"Cima Adamello","meta":"Cima Adamello","zona":"Adamello","partenza":"Ponte del Guat (Val Malga)","quota_partenza":1531,"quota_max":3539,"dislivello":2000,"km":null,"difficolta":"EE / F","nota":"in giornata ~10 h, 2000 m D+ (tuo dato). Il percorso Mapy segue una via più lunga: controlla il tracciato","auto_h":1.55,"inverno":false,"s":[46.12661,10.40852],"w":[[46.13131,10.45386],[46.15615,10.49637]]},{"data":"2026-07-15","fine":"","anno":"2026","nome":"Lago di Lova – Rif. Laeng – Rif. San Fermo","meta":"Lova-San Fermo","zona":"Prealpi bresciane","partenza":"Borno","quota_partenza":876,"quota_max":1863,"dislivello":987,"km":10.3,"difficolta":"E","nota":"","auto_h":1.17,"inverno":false,"s":[45.94733,10.2064],"w":[[45.95934,10.16947]]},{"data":"2026-08-15","fine":"","anno":"2026","nome":"Rif. Prudenzini – Val Salarno","meta":"Prudenzini","zona":"Adamello","partenza":"Fabrezza","quota_partenza":1425,"quota_max":2221,"dislivello":787,"km":16.2,"difficolta":"E","nota":"","auto_h":1.53,"inverno":false,"s":[46.09489,10.43646],"w":[[46.12361,10.5018]]},{"data":"2026-08-22","fine":"","anno":"2026","nome":"Laghetti del Bruffione","meta":"Bruffione","zona":"Adamello","partenza":"Gaver","quota_partenza":1470,"quota_max":1908,"dislivello":838,"km":13.7,"difficolta":"E","nota":"","auto_h":1.98,"inverno":false,"s":[45.9295,10.473],"w":[[45.90443,10.49646]]},{"data":"2026-08-25","fine":"","anno":"2026","nome":"Rif. Garibaldi all'Adamello","meta":"Garibaldi","zona":"Adamello","partenza":"Malga Caldea (Val d'Avio)","quota_partenza":1575,"quota_max":2545,"dislivello":950,"km":16.9,"difficolta":"E","nota":"","auto_h":2.15,"inverno":false,"s":[46.2076,10.47897],"w":[[46.1785,10.4955]]},{"data":"2026-09-06","fine":"","anno":"2026","nome":"Rif. Casinei – Rif. Tuckett-Sella","meta":"Casinei-Tuckett","zona":"Brenta","partenza":"Vallesinella","quota_partenza":1488,"quota_max":2270,"dislivello":782,"km":9.2,"difficolta":"E","nota":"","auto_h":2.38,"inverno":false,"s":[46.2055,10.8475],"w":[[46.19202,10.88215]]},{"data":"2026-09-27","fine":"","anno":"2026","nome":"Rif. Fratelli Calvi","meta":"Calvi","zona":"Orobie","partenza":"Carona","quota_partenza":1136,"quota_max":2000,"dislivello":864,"km":16.9,"difficolta":"E","nota":"","auto_h":1.55,"inverno":false,"s":[46.02139,9.78285],"w":[[46.02353,9.87701]]},{"data":"2026-10-31","fine":"","anno":"2026","nome":"Val Grande (Vezza d'Oglio)","meta":"Val Grande","zona":"Alta Valcamonica","partenza":"Vezza d'Oglio","quota_partenza":1059,"quota_max":1789,"dislivello":718,"km":14.4,"difficolta":"E","nota":"","auto_h":1.6,"inverno":false,"s":[46.24021,10.39973],"w":[[46.29771,10.40147]]},{"data":"2026-12-06","fine":"","anno":"2026","nome":"Lessinia – Rif. Primaneve (anello con Rif. Podestaria)","meta":"Primaneve-Podestaria","zona":"Lessinia","partenza":"Rif. Bocca di Selva","quota_partenza":1548,"quota_max":1760,"dislivello":275,"km":8.5,"difficolta":"E","nota":"anello Bocca di Selva → Primaneve → Podestaria","auto_h":1.52,"inverno":true,"s":[45.6769,11.05],"w":[[45.692,11.0577],[45.7018,11.0478]]},{"data":"2026-12-08","fine":"","anno":"2026","nome":"Rif. Crocedomini da Rif. Tassara (Bazena)","meta":"Crocedomini","zona":"Adamello","partenza":"Rif. Tassara (Bazena)","quota_partenza":1797,"quota_max":1890,"dislivello":93,"km":3.6,"difficolta":"T","nota":"percorso più breve A/R","auto_h":1.28,"inverno":true,"rt":"foot_fast","s":[45.9164,10.3944],"w":[[45.9072,10.4097]]},{"data":"2026-12-28","fine":"","anno":"2026","nome":"Passo dei Campelli – Rif. Campione (neve)","meta":"Campelli-Campione","zona":"Orobie","partenza":"Schilpario (loc. Fondi)","quota_partenza":1251,"quota_max":1944,"dislivello":670,"km":13.4,"difficolta":"E","nota":"su neve, via Rif. Cimon della Bagozza","auto_h":1.33,"inverno":true,"s":[46.01836,10.20338],"w":[[46.0242,10.2272],[46.028,10.2545],[46.0334,10.2574]]}],"P":[{"fonte":"Lista tua","nome":"Rif. Longo – Lago del Diavolo","zona":"Orobie","partenza":"Carona","auto_h":1.55,"km":18.1,"dislivello":1098,"quota_max":2140,"quota_partenza":1136,"giorni":1,"difficolta":"E","stagione":"giu–ott","inverno":false,"perche":"Stessa partenza del Calvi: puoi unirli in 2 giorni.","s":[46.02139,9.78285],"w":[[46.04377,9.8705]],"check":""},{"fonte":"Lista tua","nome":"Rif. Maria e Franco (Passo Dernal)","zona":"Adamello","partenza":"Lago d'Arno","auto_h":1.38,"km":9.3,"dislivello":768,"quota_max":2580,"quota_partenza":1820,"giorni":1,"difficolta":"EE","stagione":"lug–set","inverno":false,"perche":"Il rifugio più alto del Bresciano.","s":[46.0459,10.44188],"w":[[46.02394,10.46512]],"check":""},{"fonte":"Lista tua","nome":"Rif. Tonolini – Lago Baitone","zona":"Adamello","partenza":"Ponte del Guat (Val Malga)","auto_h":1.55,"km":12.3,"dislivello":905,"quota_max":2442,"quota_partenza":1531,"giorni":1,"difficolta":"E","stagione":"lug–set","inverno":false,"perche":"Stessa partenza della Cima Adamello.","s":[46.12661,10.40852],"w":[[46.15042,10.44031]],"check":""},{"fonte":"Lista tua","nome":"Giro dei 5 laghi (Madonna di Campiglio)","zona":"Brenta/Presanella","partenza":"Madonna di Campiglio","auto_h":2.23,"km":12.7,"dislivello":862,"quota_max":2374,"quota_partenza":1499,"giorni":1,"difficolta":"E","stagione":"lug–set","inverno":false,"perche":"Con l'impianto del Pradalago il dislivello cala molto.","s":[46.22699,10.82702],"w":[[46.24823,10.77812]],"check":""},{"fonte":"Lista tua","nome":"Rif. Brentei","zona":"Brenta","partenza":"Vallesinella","auto_h":2.38,"km":11.1,"dislivello":721,"quota_max":2180,"quota_partenza":1488,"giorni":1,"difficolta":"E","stagione":"lug–set","inverno":false,"perche":"Stessa partenza del Tuckett.","s":[46.2055,10.8475],"w":[[46.17525,10.87603]],"check":""},{"fonte":"Lista tua","nome":"Laghi Gemelli","zona":"Orobie","partenza":"Carona","auto_h":1.55,"km":11.8,"dislivello":912,"quota_max":1960,"quota_partenza":1100,"giorni":1,"difficolta":"E","stagione":"giu–ott","inverno":false,"perche":"Classico orobico, fattibile anche a inizio stagione.","s":[46.02139,9.78285],"w":[[45.99297,9.80354]],"check":""},{"fonte":"Proposta","nome":"Ferrata Susatti – Cima Capi","zona":"Garda & Baldo","partenza":"Biacesa (Riva del Garda)","auto_h":1.67,"km":4.4,"dislivello":451,"quota_max":837,"quota_partenza":411,"giorni":1,"difficolta":"EEA facile","stagione":"tutto l'anno","inverno":true,"perche":"Ferrata facile per provare il kit nuovo; esposta a sud, ok anche d'inverno senza neve.","s":[45.86501,10.80543],"w":[[45.871,10.796]],"check":""},{"fonte":"Proposta","nome":"Via dell'Amicizia – Cima SAT","zona":"Garda & Baldo","partenza":"Riva del Garda","auto_h":1.57,"km":12.2,"dislivello":1191,"quota_max":1240,"quota_partenza":70,"giorni":1,"difficolta":"EEA medio","stagione":"mar–nov","inverno":false,"perche":"Seconda ferrata: le scale verticali sopra Riva.","s":[45.88675,10.84577],"w":[[45.88615,10.82298]],"check":""},{"fonte":"Proposta","nome":"Sentiero dei Fiori (Passo Paradiso)","zona":"Alta Valcamonica","partenza":"Passo del Tonale","auto_h":1.98,"km":12.9,"dislivello":756,"quota_max":2580,"quota_partenza":1859,"giorni":1,"difficolta":"EEA","stagione":"lug–set","inverno":false,"perche":"Ferrata tra i resti della Grande Guerra.","s":[46.25936,10.5849],"w":[[46.23947,10.58057]],"check":""},{"fonte":"Proposta","nome":"Presolana Occidentale – via normale","zona":"Orobie","partenza":"Passo della Presolana","auto_h":1.22,"km":11.1,"dislivello":1199,"quota_max":2510,"quota_partenza":1289,"giorni":1,"difficolta":"EE / F (I–II)","stagione":"giu–ott","inverno":false,"perche":"Il passo logico dopo 3 notti al Bivacco Clusone. Casco.","s":[45.92921,10.09902],"w":[[45.9566,10.0555]],"check":""},{"fonte":"Proposta","nome":"Pizzo Arera","zona":"Orobie","partenza":"Plassa (Oltre il Colle)","auto_h":1.38,"km":10.8,"dislivello":1332,"quota_max":2500,"quota_partenza":1168,"giorni":1,"difficolta":"EE","stagione":"giu–ott","inverno":false,"perche":"Prosegue la Capanna 2000 fino in vetta.","s":[45.91104,9.79914],"w":[[45.93459,9.81582]],"check":""},{"fonte":"Proposta","nome":"Corna Blacca","zona":"Prealpi bresciane","partenza":"Pezzeda (Collio)","auto_h":1.43,"km":9.1,"dislivello":463,"quota_max":2000,"quota_partenza":1600,"giorni":1,"difficolta":"EE","stagione":"mag–nov","inverno":false,"perche":"Vetta panoramica della Val Trompia.","s":[45.79018,10.33915],"w":[[45.79108,10.3829]],"check":""},{"fonte":"Proposta","nome":"Sentiero Roma: anello Omio – Gianetti","zona":"Val Masino","partenza":"Bagni di Masino","auto_h":2.28,"km":15.3,"dislivello":1537,"quota_max":2610,"quota_partenza":1172,"giorni":2,"difficolta":"EE / EEA","stagione":"lug–set","inverno":false,"perche":"Anello di 2 giorni sul granito della Val Masino.","s":[46.24499,9.59766],"w":[[46.24948,9.56753],[46.28058,9.58419]],"check":""},{"fonte":"Dopo corso alpinismo","nome":"Lobbia Alta – Rif. ai Caduti dell'Adamello","zona":"Adamello","partenza":"Malga Bedole (Val di Genova)","auto_h":2.43,"km":18.8,"dislivello":1439,"quota_max":3020,"quota_partenza":1637,"giorni":2,"difficolta":"F (ghiacciaio)","stagione":"lug–ago","inverno":false,"perche":"Prima uscita su ghiacciaio dopo il corso.","s":[46.19763,10.59674],"w":[[46.16863,10.56496]],"check":""},{"fonte":"Proposta","nome":"Rif. Branca – Ghiacciaio dei Forni","zona":"Ortles-Cevedale","partenza":"Rif. Forni (Valfurva)","auto_h":2.85,"km":5.4,"dislivello":305,"quota_max":2485,"quota_partenza":2174,"giorni":2,"difficolta":"E","stagione":"lug–set","inverno":false,"perche":"Sentiero glaciologico facile; 2h50 d'auto: meglio con notte in zona.","s":[46.42016,10.5549],"w":[[46.41484,10.58411]],"check":"> 2h30 d'auto"},{"fonte":"Inverno","nome":"Monte Pizzocolo","zona":"Garda & Baldo","partenza":"Rif. Pirlo allo Spino","auto_h":1.63,"km":8.1,"dislivello":425,"quota_max":1580,"quota_partenza":1156,"giorni":1,"difficolta":"E","stagione":"nov–apr","inverno":true,"perche":"Classico invernale vista Garda dal Rif. Pirlo allo Spino (verifica neve).","s":[45.67799,10.55701],"w":[[45.67307,10.59205]],"check":""},{"fonte":"Inverno","nome":"Santuario della Ceriola (Monte Isola)","zona":"Prealpi bresciane","partenza":"Peschiera Maraglio (traghetto da Sulzano)","auto_h":0.57,"km":5.8,"dislivello":393,"quota_max":590,"quota_partenza":190,"giorni":1,"difficolta":"T","stagione":"tutto l'anno","inverno":true,"perche":"Giro facile sul lago, perfetto con brutto tempo in quota.","s":[45.69384,10.09241],"w":[[45.70337,10.08927]],"check":""},{"fonte":"Inverno","nome":"Cima Comer","zona":"Garda & Baldo","partenza":"Sasso (Gargnano)","auto_h":1.23,"km":7.3,"dislivello":437,"quota_max":1269,"quota_partenza":861,"giorni":1,"difficolta":"E","stagione":"ott–mag","inverno":true,"perche":"Balcone sul Garda, versante soleggiato.","s":[45.7055,10.6465],"w":[[45.71236,10.67193]],"check":""},{"fonte":"Inverno","nome":"Monte Orfano","zona":"Prealpi bresciane","partenza":"Coccaglio","auto_h":0.42,"km":12.9,"dislivello":283,"quota_max":439,"quota_partenza":155,"giorni":1,"difficolta":"T","stagione":"tutto l'anno","inverno":true,"perche":"A 30 minuti da Brescia: per un'uscita breve o al tramonto.","s":[45.5557,9.96456],"w":[[45.59019,9.95093]],"check":""},{"fonte":"Inverno","nome":"Canto Alto","zona":"Orobie","partenza":"Sorisole","auto_h":0.78,"km":8.4,"dislivello":720,"quota_max":1139,"quota_partenza":404,"giorni":1,"difficolta":"E","stagione":"ott–apr","inverno":true,"perche":"Prealpe bergamasca con vista su pianura e Orobie.","s":[45.74457,9.66261],"w":[[45.7701,9.66987]],"check":""},{"fonte":"Inverno","nome":"Monte Bronzone","zona":"Prealpi bresciane","partenza":"Vigolo","auto_h":1.02,"km":12.6,"dislivello":846,"quota_max":1329,"quota_partenza":550,"giorni":1,"difficolta":"E","stagione":"ott–apr","inverno":true,"perche":"Vista sul Lago d'Iseo dal lato bergamasco.","s":[45.71578,10.02272],"w":[[45.70894,9.99097]],"check":""},{"fonte":"Inverno","nome":"Monte Brione","zona":"Garda & Baldo","partenza":"Torbole","auto_h":1.5,"km":7.7,"dislivello":280,"quota_max":360,"quota_partenza":70,"giorni":1,"difficolta":"T","stagione":"tutto l'anno","inverno":true,"perche":"Facile, con forti della Grande Guerra e vista sull'Alto Garda.","s":[45.871,10.873],"w":[[45.88498,10.87459]],"check":""},{"fonte":"Inverno","nome":"Monte Castello di Gaino","zona":"Garda & Baldo","partenza":"Gaino (Toscolano)","auto_h":0.92,"km":5.4,"dislivello":559,"quota_max":833,"quota_partenza":276,"giorni":1,"difficolta":"E","stagione":"tutto l'anno","inverno":true,"perche":"Breve e ripido, panorama su tutto il Garda.","s":[45.65435,10.61427],"w":[[45.66904,10.62139]],"check":""},{"fonte":"Inverno","nome":"Monte Guglielmo con ciaspole","zona":"Prealpi bresciane","partenza":"Pezzoro","auto_h":0.85,"km":11.6,"dislivello":1040,"quota_max":1940,"quota_partenza":896,"giorni":1,"difficolta":"E (ciaspole)","stagione":"dic–mar","inverno":true,"perche":"Ciaspolata classica; con neve abbondante porta ARTVA, pala e sonda.","s":[45.76189,10.21771],"w":[[45.75585,10.16836]],"check":""}]}</script>
+<script>
+const SRC="<!DOCTYPE html>\n"+document.documentElement.outerHTML;
+let DB=JSON.parse(document.getElementById('dati').textContent), PENDING=false;
+try{const ls=JSON.parse(localStorage.getItem('trekDB')||'null'); if(ls&&ls.saved>(DB.saved||0)){DB=ls;PENDING=true;}}catch(e){}
+let U=DB.U,P=DB.P;
+const ZC={"Adamello":"#2e6f9e","Orobie":"#d47a2a","Prealpi bresciane":"#6aa127","Garda & Baldo":"#2aa1a1","Valtellina":"#7a5bb5","Alta Valcamonica":"#b8434f","Brenta":"#8a6d3b","Brenta/Presanella":"#b0924f","Ortles-Cevedale":"#55697a","Val Masino":"#a35295","Lessinia":"#5f8f3e"};
+const HOME=[45.541,10.211];
+const col=z=>ZC[z]||"#888", fmt=n=>n==null||n===""?"–":(+n).toLocaleString("it-IT"), dIT=s=>s?s.split("-").reverse().join("/"):"";
+const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const hh=x=>{if(x==null)return"–";const m=Math.round(x*60);return Math.floor(m/60)+"h"+String(m%60).padStart(2,"0");};
+const pt=p=>`${p[1]},${p[0]}`;
+const walk=t=>`https://mapy.com/fnc/v1/route?mapset=outdoor&routeType=${t.rt||"foot_hiking"}&start=${pt(t.s)}&waypoints=${t.w.map(pt).join(";")}&end=${pt(t.s)}`;
+const car=t=>`https://mapy.com/fnc/v1/route?mapset=outdoor&routeType=car_fast&start=${pt(HOME)}&end=${pt(t.s)}`;
+const pin=t=>{const p=t.w[t.w.length-1];return `https://mapy.com/fnc/v1/showmap?mapset=outdoor&zoom=14&center=${pt(p)}`;};
+const links=t=>(t.s&&t.w&&t.w.length)?`<a class="lk walk" href="${walk(t)}" target="_blank">🥾 A/R</a><a class="lk car" href="${car(t)}" target="_blank">🚗 ${hh(t.auto_h)}</a><a class="lk pin" href="${pin(t)}" target="_blank">📍</a>`:`<a class="lk pin" href="https://mapy.com/fnc/v1/search?mapset=outdoor&query=${encodeURIComponent(t.nome)}" target="_blank">🔎 Mapy</a>`;
+let map,layer,charts={};
+const rng=v=>v?v.split("-").map(Number):null;
+function okCommon(t){
+  const a=fAuto.value,k=rng(fKm.value),u=rng(fUp.value),w=fWin.value;
+  if(a){const x=+a;if(x==99?!(t.auto_h>2.5):!(t.auto_h<=x))return false;}
+  if(k&&!(t.km>k[0]&&t.km<=k[1]))return false;
+  if(u&&!(t.dislivello>u[0]&&t.dislivello<=u[1]))return false;
+  if(w&&!t.inverno)return false; return true;}
+function filtU(){const a=fAnno.value,z=fZona.value;return U.filter(t=>(!a||t.anno==a)&&(!z||t.zona==z)&&okCommon(t));}
+function filtP(){const z=fZona.value;return P.filter(t=>(!z||t.zona==z)&&okCommon(t));}
+function opts(){const a=fAnno.value,z=fZona.value;
+  fAnno.innerHTML='<option value="">Tutti</option>'+[...new Set(U.map(t=>t.anno))].sort().reverse().map(x=>`<option>${x}</option>`).join("");
+  fZona.innerHTML='<option value="">Tutte</option>'+[...new Set([...U,...P].map(t=>t.zona))].sort().map(x=>`<option>${esc(x)}</option>`).join("");
+  fAnno.value=a;fZona.value=z;}
+function kpi(){const s=k=>U.reduce((a,t)=>a+(+t[k]||0),0),mx=Math.max(...U.map(t=>+t.quota_max||0)),top=U.find(t=>+t.quota_max==mx);
+  const by={};U.forEach(t=>{(by[t.anno]=by[t.anno]||{n:0,d:0});by[t.anno].n++;by[t.anno].d+=+t.dislivello||0});
+  const ys=Object.keys(by).sort(),y0=ys.at(-1),y1=ys.at(-2);
+  lead.textContent=`${U.length} uscite dal ${ys[0]}. Nel ${y0}: ${by[y0].n} uscite e ${fmt(by[y0].d)} m di dislivello`+(y1?`, contro ${by[y1].n} nel ${y1}.`:".");
+  tiles.innerHTML=[["Uscite totali",U.length],["Dislivello positivo (m)",fmt(s("dislivello"))],["Km totali",fmt(Math.round(s("km")))],["Quota massima",fmt(mx)+" m",top?.nome],["Mete diverse",new Set(U.map(t=>t.meta)).size],["Prossimi in lista",P.length]]
+   .map(([l,v,x])=>`<div class="tile"><div class="l">${l}</div><div class="v">${v}</div>${x?`<div class="note">${esc(x)}</div>`:""}</div>`).join("");}
+function pop(t,head){return `<b>${esc(t.nome)}</b><br>${head}<br>A/R ${fmt(t.km)} km · D+ ${fmt(t.dislivello)} m · max ${fmt(t.quota_max)} m · ${esc(t.difficolta)}<br>Partenza: ${esc(t.partenza)}<div style="margin-top:6px">${links(t)}</div>`;}
+function drawMap(){
+  if(!window.L){document.getElementById('map').innerHTML='<p class="note" style="padding:20px">Mappa non disponibile: serve la connessione internet.</p>';return;}
+  if(!map){map=L.map("map",{scrollWheelZoom:false});L.tileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",{maxZoom:17,attribution:'© OpenStreetMap, SRTM | © OpenTopoMap (CC-BY-SA)'}).addTo(map);}
+  if(layer)layer.remove();layer=L.layerGroup().addTo(map);const pts=[];
+  const g={};filtU().forEach(t=>{(g[t.meta]=g[t.meta]||[]).push(t)});
+  Object.values(g).forEach(v=>{v.sort((a,b)=>b.data.localeCompare(a.data));const t=v[0];if(!t.w||!t.w.length)return;const p=t.w[t.w.length-1];pts.push(p);
+    L.circleMarker(p,{radius:5+Math.sqrt(v.length)*3,color:"#fff",weight:1.5,fillColor:col(t.zona),fillOpacity:.9}).addTo(layer)
+     .bindPopup(pop(t,`${v.length} ${v.length>1?"visite":"visita"} · ultima ${dIT(t.data)}`));});
+  if(fPro.checked)filtP().filter(t=>t.w&&t.w.length).forEach(t=>{const p=t.w[t.w.length-1];pts.push(p);
+    L.circleMarker(p,{radius:8,color:col(t.zona),weight:2.5,dashArray:"4 3",fillOpacity:0}).addTo(layer).bindPopup(pop(t,`${esc(t.fonte)} · ${esc(t.stagione)}`));});
+  if(pts.length)map.fitBounds(pts,{padding:[30,30],maxZoom:12});
+  legend.innerHTML=[...new Set([...U,...P].map(t=>t.zona))].sort().map(z=>`<span><i style="background:${col(z)}"></i>${esc(z)}</span>`).join("");}
+function chart(id,cfg){if(!window.Chart)return;charts[id]?.destroy();charts[id]=new Chart(document.getElementById(id),cfg);}
+function drawCharts(){
+  const by={};U.forEach(t=>{(by[t.anno]=by[t.anno]||{n:0,d:0});by[t.anno].n++;by[t.anno].d+=+t.dislivello||0});const ys=Object.keys(by).sort();
+  chart("cAnni",{data:{labels:ys,datasets:[{type:"bar",label:"Uscite",data:ys.map(y=>by[y].n),backgroundColor:"#6aa127",borderRadius:6,yAxisID:"y"},{type:"line",label:"D+ (m)",data:ys.map(y=>by[y].d),borderColor:"#2c3d21",backgroundColor:"#2c3d21",yAxisID:"y1",tension:0}]},
+    options:{scales:{y:{beginAtZero:true,title:{display:true,text:"uscite"}},y1:{beginAtZero:true,position:"right",grid:{display:false},title:{display:true,text:"D+ m"}}}}});
+  const s=[...U].sort((a,b)=>a.data.localeCompare(b.data));
+  chart("cQuote",{type:"bar",data:{labels:s.map(t=>dIT(t.data)),datasets:[{data:s.map(t=>[+t.quota_partenza||0,+t.quota_max||0]),backgroundColor:s.map(t=>col(t.zona)),borderRadius:3}]},
+    options:{plugins:{legend:{display:false},tooltip:{callbacks:{title:i=>s[i[0].dataIndex].nome,label:i=>{const t=s[i.dataIndex];return `${dIT(t.data)}: ${fmt(t.quota_partenza)} → ${fmt(t.quota_max)} m`}}}},scales:{x:{ticks:{maxTicksLimit:8}},y:{min:0,max:3800}}}});
+  const m={};U.forEach(t=>m[t.meta]=(m[t.meta]||0)+1);const mm=Object.entries(m).filter(x=>x[1]>1).sort((a,b)=>b[1]-a[1]);
+  chart("cMete",{type:"bar",data:{labels:mm.map(x=>x[0]),datasets:[{data:mm.map(x=>x[1]),backgroundColor:"#6aa127",borderRadius:6}]},options:{indexAxis:"y",plugins:{legend:{display:false}},scales:{x:{ticks:{stepSize:1}}}}});
+  const z={};U.forEach(t=>z[t.zona]=(z[t.zona]||0)+1);const zz=Object.entries(z).sort((a,b)=>b[1]-a[1]);
+  chart("cZone",{type:"bar",data:{labels:zz.map(x=>x[0]),datasets:[{data:zz.map(x=>x[1]),backgroundColor:zz.map(x=>col(x[0])),borderRadius:6}]},options:{indexAxis:"y",plugins:{legend:{display:false}}}});}
+const W=t=>t.inverno?'<span class="badge w">❄️ inverno</span>':'';
+function drawTables(){
+  const u=filtU().sort((a,b)=>b.data.localeCompare(a.data)), p=filtP().sort((a,b)=>(a.auto_h??9)-(b.auto_h??9));
+  cntU.textContent=`(${u.length} di ${U.length})`; cntP.textContent=`(${p.length} di ${P.length})`;
+  tU.innerHTML="<tr><th>Data</th><th>Uscita</th><th>Zona</th><th>Partenza</th><th>Auto</th><th>Km A/R</th><th>D+ m</th><th>Quota max</th><th>Diff.</th><th>Note</th><th>Mapy</th><th></th></tr>"+
+   u.map(t=>`<tr><td>${dIT(t.data)}${t.fine?"–"+dIT(t.fine).slice(0,5):""}</td><td>${esc(t.nome)}${W(t)}</td><td>${esc(t.zona)}</td><td>${esc(t.partenza)}</td><td class="n">${hh(t.auto_h)}</td><td class="n">${fmt(t.km)}</td><td class="n">${fmt(t.dislivello)}</td><td class="n">${fmt(t.quota_max)}</td><td>${esc(t.difficolta)}</td><td>${esc(t.nota)}</td><td>${links(t)}</td><td><button class="mini" title="Elimina" data-del-u="${U.indexOf(t)}">🗑</button></td></tr>`).join("");
+  tP.innerHTML="<tr><th>Fonte</th><th>Meta</th><th>Zona</th><th>Partenza</th><th>Auto</th><th>Km A/R</th><th>D+ m</th><th>Quota max</th><th>Giorni</th><th>Diff.</th><th>Stagione</th><th>Perché</th><th>Mapy</th><th></th></tr>"+
+   p.map(t=>`<tr><td><span class="pill">${esc(t.fonte)}</span></td><td>${esc(t.nome)}${W(t)}${t.check?`<span class="badge x">${esc(t.check)}</span>`:""}</td><td>${esc(t.zona)}</td><td>${esc(t.partenza)}</td><td class="n">${hh(t.auto_h)}</td><td class="n">${fmt(t.km)}</td><td class="n">${fmt(t.dislivello)}</td><td class="n">${fmt(t.quota_max)}</td><td class="n">${t.giorni}</td><td>${esc(t.difficolta)}</td><td>${esc(t.stagione)}</td><td class="w">${esc(t.perche)}</td><td>${links(t)}</td><td style="white-space:nowrap"><button class="mini" title="Segna come fatto" data-done="${P.indexOf(t)}">✔</button><button class="mini" title="Elimina" data-del-p="${P.indexOf(t)}">🗑</button></td></tr>`).join("");}
+if(window.Chart){Chart.defaults.font.family='Inter, Arial, sans-serif';Chart.defaults.color='#4b5543';}
+function refresh(){opts();kpi();drawMap();drawCharts();drawTables();zoneList.innerHTML=[...new Set([...U,...P].map(t=>t.zona))].map(z=>`<option value="${esc(z)}">`).join("");pending.textContent=PENDING?"● modifiche da salvare nel file":"";}
+function persist(){DB={saved:Date.now(),U,P};PENDING=true;try{localStorage.setItem('trekDB',JSON.stringify(DB));}catch(e){}refresh();}
+const parseLL=s=>{const m=String(s||"").match(/(-?\d+\.\d+)\D+?(-?\d+\.\d+)/);return m?[+m[1],+m[2]]:null;};
+const fmtLL=p=>p?`${p[0]}N, ${p[1]}E`:"";
+let EDIT=null;
+function openForm(pre,donefrom){EDIT=donefrom;const f=pre||{};
+  iTipo.value=f.tipo||"fatto";iData.value=f.data||new Date().toISOString().slice(0,10);iNome.value=f.nome||"";iZona.value=f.zona||"";iPart.value=f.partenza||"";
+  iPS.value=fmtLL(f.s);iPM.value=fmtLL(f.w&&f.w[f.w.length-1]);iKm.value=f.km??"";iUp.value=f.dislivello??"";iMax.value=f.quota_max??"";iAuto.value=f.auto_h??"";
+  iDiff.value=f.difficolta||"E";iStag.value=f.stagione||"";iInv.checked=!!f.inverno;iNote.value=f.nota||f.perche||"";
+  mTitle.textContent=donefrom!=null?"Segna come fatto":"Aggiungi un trekking";lData.style.display=iTipo.value=="fatto"?"":"none";mod.hidden=false;iNome.focus();}
+iTipo.onchange=()=>{lData.style.display=iTipo.value=="fatto"?"":"none";};
+bAdd.onclick=()=>openForm();
+mCancel.onclick=()=>{mod.hidden=true;};
+mOk.onclick=()=>{
+  if(!iNome.value.trim()){iNome.focus();return;}
+  const s=parseLL(iPS.value),m=parseLL(iPM.value),n=v=>v===""?null:+v;
+  const base={nome:iNome.value.trim(),zona:iZona.value.trim()||"Altro",partenza:iPart.value.trim(),km:n(iKm.value),dislivello:n(iUp.value),quota_max:n(iMax.value),auto_h:n(iAuto.value),difficolta:iDiff.value,inverno:iInv.checked,stagione:iStag.value.trim(),s:s,w:m?[m]:[]};
+  if(EDIT!=null&&P[EDIT]&&P[EDIT].w&&P[EDIT].w.length>1&&m&&fmtLL(m)==fmtLL(P[EDIT].w.at(-1)))base.w=P[EDIT].w;
+  if(EDIT!=null&&P[EDIT]&&P[EDIT].rt)base.rt=P[EDIT].rt;
+  if(iTipo.value=="fatto"){const d=iData.value||new Date().toISOString().slice(0,10);
+    U.push({...base,data:d,fine:"",anno:d.slice(0,4),meta:base.nome,quota_partenza:EDIT!=null&&P[EDIT]?P[EDIT].quota_partenza:null,nota:iNote.value.trim()});
+    if(EDIT!=null)P.splice(EDIT,1);}
+  else P.push({...base,fonte:"In programma",giorni:1,perche:iNote.value.trim(),quota_partenza:null,check:""});
+  mod.hidden=true;persist();};
+document.addEventListener("click",e=>{const b=e.target.closest("button");if(!b)return;
+  if(b.dataset.done!=null){const t=P[+b.dataset.done];openForm({...t,tipo:"fatto",data:new Date().toISOString().slice(0,10),nota:"",perche:""},+b.dataset.done);}
+  if(b.dataset.delP!=null){const t=P[+b.dataset.delP];if(confirmBox(t.nome)){P.splice(+b.dataset.delP,1);persist();}}
+  if(b.dataset.delU!=null){const t=U[+b.dataset.delU];if(confirmBox(t.nome)){U.splice(+b.dataset.delU,1);persist();}}});
+let lastDel=null;function confirmBox(n){const k=n+"|"+Math.floor(Date.now()/4000);if(lastDel===k){lastDel=null;return true;}lastDel=k;pending.textContent="Premi di nuovo 🗑 entro pochi secondi per eliminare: "+n;return false;}
+bSave.onclick=()=>{DB={saved:DB.saved||Date.now(),U,P};
+  const json=JSON.stringify(DB).replace(/</g,"\\u003c");
+  const out=SRC.replace(/(<script id="dati" type="application\/json">)[\s\S]*?(<\/script>)/,(a,x,y)=>x+json+y);
+  const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([out],{type:"text/html"}));a.download="Dashboard_Trekking.html";document.body.appendChild(a);a.click();a.remove();
+  PENDING=false;refresh();pending.textContent="✔ file scaricato: sostituisci il vecchio con questo";};
+refresh();
+[fAuto,fKm,fUp,fWin,fAnno,fZona].forEach(e=>e.onchange=()=>{drawMap();drawTables();});fPro.onchange=drawMap;
+fReset.onclick=()=>{[fAuto,fKm,fUp,fWin,fAnno,fZona].forEach(e=>e.value="");drawMap();drawTables();};
+</script></body></html>
